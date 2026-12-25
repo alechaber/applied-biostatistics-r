@@ -1,0 +1,1132 @@
+---
+title: "Assignment 2: Recovery after Traumatic Brain Injury"
+author: "Alec Haber"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: none
+    math_method: mathml
+---
+
+# Setup
+
+## Packages
+
+```{r packages, message = FALSE, warning = FALSE}
+# Load packages for data handling, tables, models, survival analysis and plots
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(knitr)
+  library(nlme)
+  library(survival)
+})
+```
+
+## Plot settings
+
+```{r plot-settings}
+# Set the figure size, plot theme and a fixed color for each group
+knitr::opts_chunk$set(fig.width = 8, fig.height = 4.5)
+theme_set(theme_minimal(base_size = 12))
+theme_update(
+  plot.title = element_text(face = "bold"),
+  legend.position = "bottom"
+)
+gcs_colors <- c(Mild = "#0072B2", Moderate = "#E69F00", Severe = "#A63A50")
+sex_colors <- c(Female = "#0072B2", Male = "#E69F00")
+year_colors <- c("1" = "#0072B2", "2" = "#E69F00", "5" = "#A63A50")
+```
+
+## Helper functions
+
+The helper functions listed in the appendix run here before any analysis. Later code can then use them.
+
+```{r helpers-run, ref.label = "helpers", echo = FALSE}
+```
+
+## Data
+
+```{r read-data}
+# Read the files, treat blanks as missing, and set Mild and Female as reference levels
+baseline_raw <- read.csv("data/tbims_baseline.csv", na.strings = c("", "NA"))
+followup <- read.csv("data/tbims_followup.csv", na.strings = c("", "NA"))
+baseline <- baseline_raw %>%
+  mutate(
+    gcs = factor(gcs, levels = c("Mild", "Moderate", "Severe")),
+    sex = factor(sex, levels = c("Female", "Male"))
+  )
+```
+
+The data come from the files `tbims_baseline.csv` (Form 1) and `tbims_followup.csv` (Form 2) from the Traumatic Brain Injury Model Systems (TBIMS) program. Both files were prepared from this source: Traumatic Brain Injury Model Systems Program. Traumatic Brain Injury Model Systems National Database. Distributed by the TBIMS National Data and Statistical Center. DOI 10.17605/OSF.IO/A4XZB.
+
+## Totals and constants
+
+```{r totals}
+# Totals and fixed values used throughout the report
+n_baseline <- nrow(baseline)
+n_followup <- nrow(followup)
+visit_years <- sort(unique(followup$visit))
+alpha_level <- 0.05
+age_step <- 10
+fim_step <- 10
+fim_min <- 18
+fim_max <- 126
+drs_max <- 29
+term_labels <- c(
+  "(Intercept)" = "Intercept",
+  "fim_adm" = "Admission FIM (per point)",
+  "gcsModerate" = "GCS Moderate vs Mild",
+  "gcsSevere" = "GCS Severe vs Mild",
+  "age" = "Age at injury (per year)",
+  "sexMale" = "Male vs Female",
+  "injury_year" = "Injury year (per year)",
+  "visit_factor2" = "Year 2 vs year 1",
+  "visit_factor5" = "Year 5 vs year 1"
+)
+```
+
+All tests are two-sided with &alpha; = `r alpha_level`, and intervals are 95% confidence intervals (CI).
+
+# Question 1. Audit the cohort
+
+## 1(a) Unique study_id in the baseline file
+
+```{r q1-1a}
+n_distinct_baseline_ids <- n_distinct(baseline$study_id)
+n_duplicate_baseline_ids <- sum(duplicated(baseline$study_id))
+```
+
+Each study_id appears only once in the baseline file. The file has `r fmt_n(n_baseline)` rows and `r fmt_n(n_distinct_baseline_ids)` distinct study_id values, and `r n_duplicate_baseline_ids` IDs repeat.
+
+## 1(b) Unique study_id and visit pairs in the follow-up file
+
+```{r q1-1b}
+visit_pairs <- followup[, c("study_id", "visit")]
+n_duplicate_visit_pairs <- sum(duplicated(visit_pairs))
+```
+
+Each combination of study_id and visit appears only once in the follow-up file, and `r n_duplicate_visit_pairs` pairs repeat.
+
+## 1(c) Link the follow-up rows to the baseline file
+
+```{r q1-1c}
+followup_ids <- unique(followup$study_id)
+ids_missing_from_baseline <- setdiff(followup_ids, baseline$study_id)
+n_followup_ids_not_in_baseline <- length(ids_missing_from_baseline)
+# Add the baseline variables to every follow-up row
+followup_linked <- left_join(followup, baseline, by = "study_id")
+n_rows_before_join <- nrow(followup)
+n_rows_after_join <- nrow(followup_linked)
+```
+
+No, the join did not add or drop any rows. Every study_id in the follow-up file also appears in the baseline file, with `r n_followup_ids_not_in_baseline` missing. The follow-up file had `r fmt_n(n_rows_before_join)` rows before the join and `r fmt_n(n_rows_after_join)` after.
+
+## 2(a) Record counts
+
+```{r q1-2a}
+n_followup_participants <- n_distinct(followup$study_id)
+n_baseline_without_followup <- sum(!baseline$study_id %in% followup$study_id)
+```
+
+The baseline file has `r fmt_n(n_baseline)` rows, and the follow-up file has `r fmt_n(n_followup)` rows. `r fmt_n(n_followup_participants)` distinct participants have at least one follow-up row. `r fmt_n(n_baseline_without_followup)` baseline participants had no row in the prepared follow-up file.
+
+## 2(b) Status at each follow-up year
+
+```{r q1-2b-table}
+status_by_visit <- count(followup, status, visit)
+status_counts <- pivot_wider(
+  status_by_visit,
+  names_from = visit,
+  values_from = n,
+  names_prefix = "Year ",
+  values_fill = 0
+)
+kable(status_counts, caption = "Table 1. Follow-up rows by status and follow-up year")
+```
+
+```{r q1-2b-figure}
+status_plot_data <- mutate(status_by_visit, visit = factor(visit))
+ggplot(status_plot_data, aes(x = reorder(status, n), y = n, fill = visit)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+  coord_flip() +
+  scale_fill_manual(values = year_colors) +
+  labs(
+    title = "Figure 1. Follow-up rows by status and year",
+    x = "Status",
+    y = "Number of follow-up rows",
+    fill = "Follow-up year"
+  )
+```
+
+The file holds a row for each scheduled visit because TBIMS centers record the result of every follow-up window, including windows with no interview. The row then shows why the outcome is missing. For example, `status = "Expired"` marks a scheduled visit for a participant who had died before that visit and could not be interviewed (Table 1, Figure 1).
+
+## 2(c) Observed outcomes at each visit
+
+```{r q1-2c-table}
+followed_rows <- filter(followup, status == "Followed")
+n_followed_missing_drs <- sum(is.na(followed_rows$drs))
+n_followed_missing_employment <- sum(is.na(followed_rows$employed_fu))
+observed_counts <- followup %>%
+  group_by(visit) %>%
+  summarise(
+    followed = sum(status == "Followed"),
+    employment_observed = sum(!is.na(employed_fu)),
+    drs_observed = sum(!is.na(drs)),
+    .groups = "drop"
+  )
+kable(
+  observed_counts,
+  col.names = c("Year", "Status Followed", "Employment observed", "DRS observed"),
+  caption = "Table 2. Participants with each observed outcome by follow-up year"
+)
+```
+
+```{r q1-2c-figure}
+observed_plot_data <- observed_counts %>%
+  pivot_longer(-visit, names_to = "measure", values_to = "participants") %>%
+  mutate(
+    measure = factor(
+      measure,
+      levels = c("followed", "employment_observed", "drs_observed"),
+      labels = c("Status Followed", "Employment observed", "DRS observed")
+    ),
+    visit = factor(visit)
+  )
+ggplot(observed_plot_data, aes(x = visit, y = participants, fill = measure)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+  scale_fill_manual(values = unname(year_colors)) +
+  labs(
+    title = "Figure 2. Followed participants and observed outcomes by year",
+    x = "Follow-up year",
+    y = "Number of participants",
+    fill = "Count"
+  )
+```
+
+Counts are in Table 2 and Figure 2, with a value of 0 counted as observed.
+
+Observed outcomes are fewer than Followed rows because a completed contact does not guarantee a complete answer for every item. Across all visits, `r fmt_n(n_followed_missing_drs)` Followed rows lack a Disability Rating Scale (DRS) score and `r fmt_n(n_followed_missing_employment)` lack an employment status. A participant or proxy may skip or not know an item. A DRS score is also missing when no valid score was available.
+
+## 3(a) Age, sex and Glasgow Coma Scale (GCS) category
+
+```{r q1-3a-age}
+age_quartiles <- quantile(baseline$age, probs = c(0.25, 0.5, 0.75))
+age_summary <- data.frame(
+  participants = fmt_n(n_baseline),
+  p25 = age_quartiles[1],
+  median = age_quartiles[2],
+  p75 = age_quartiles[3]
+)
+sex_counts <- baseline %>%
+  filter(!is.na(sex)) %>%
+  count(sex)
+gcs_counts <- baseline %>%
+  filter(!is.na(gcs)) %>%
+  count(gcs)
+kable(
+  age_summary,
+  col.names = c("Participants", "25th percentile", "Median", "75th percentile"),
+  row.names = FALSE,
+  caption = "Table 3. Age at injury (years)"
+)
+kable(sex_counts, col.names = c("Sex", "Participants"), caption = "Table 4. Participants by recorded sex")
+kable(gcs_counts, col.names = c("GCS category", "Participants"), caption = "Table 5. Participants by recorded GCS category")
+```
+
+```{r q1-3a-figure}
+ggplot(baseline, aes(x = age)) +
+  geom_histogram(binwidth = 5, boundary = 0, fill = "#0072B2", color = "white") +
+  geom_vline(xintercept = age_quartiles, linetype = "dashed") +
+  labs(
+    title = "Figure 3. Age at injury (dashed lines: 25th, 50th, 75th percentiles)",
+    x = "Age at injury (years)",
+    y = "Number of participants"
+  )
+```
+
+The median age at injury is `r age_quartiles[2]` years. The 25th percentile is `r age_quartiles[1]` years and the 75th percentile is `r age_quartiles[3]` years (Table 3, Figure 3). The cohort has `r fmt_n(sex_counts$n[sex_counts$sex == "Female"])` females and `r fmt_n(sex_counts$n[sex_counts$sex == "Male"])` males (Table 4). By GCS category, `r fmt_n(gcs_counts$n[gcs_counts$gcs == "Mild"])` participants are Mild, `r fmt_n(gcs_counts$n[gcs_counts$gcs == "Moderate"])` are Moderate and `r fmt_n(gcs_counts$n[gcs_counts$gcs == "Severe"])` are Severe (Table 5).
+
+## 3(b) Missing values
+
+```{r q1-3b}
+missing_counts <- baseline %>%
+  summarise(across(c(sex, gcs, fim_adm, fim_dis, employed_pre), ~ sum(is.na(.x)))) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "missing")
+kable(missing_counts, col.names = c("Variable", "Missing values"), caption = "Table 6. Missing values in the baseline file")
+```
+
+GCS category has the most missing values (`r fmt_n(missing_counts$missing[missing_counts$variable == "gcs"])`), and sex has the fewest (`r fmt_n(missing_counts$missing[missing_counts$variable == "sex"])`; Table 6).
+
+## 3(c) Special values
+
+```{r q1-3c}
+top_code_age <- max(baseline$age[baseline$age_topcoded])
+fim_example <- 66
+```
+
+The age of `r top_code_age` with `age_topcoded = TRUE` is an age range, the unknown GCS category is missing, and the Functional Independence Measure (FIM) score of `r fim_example` is an observed score. The top-coded age tells us only that the participant was `r top_code_age` or older, and the analysis uses `r top_code_age`. No severity was recorded for the unknown GCS category. Unknown is not a fourth category, and models leave that participant out. The FIM score of `r fim_example` is a real measurement inside the valid range of `r fim_min` to `r fim_max`, and the analyses use it as recorded.
+
+# Question 2. Estimate change during inpatient rehabilitation
+
+## (a) Participants with both FIM scores
+
+```{r q2a}
+fim_cohort <- filter(baseline, !is.na(fim_adm), !is.na(fim_dis))
+n_fim_cohort <- nrow(fim_cohort)
+n_fim_excluded <- n_baseline - n_fim_cohort
+```
+
+`r fmt_n(n_fim_cohort)` participants have both an admission and a discharge FIM score. The other `r fmt_n(n_fim_excluded)` participants lack one or both scores.
+
+## (b) FIM change
+
+```{r q2b}
+fim_change_data <- mutate(fim_cohort, fim_change = fim_dis - fim_adm)
+fim_change_quartiles <- quantile(fim_change_data$fim_change, probs = c(0.25, 0.5, 0.75))
+fim_change_range <- range(fim_change_data$fim_change)
+```
+
+FIM change equals discharge FIM minus admission FIM for each participant. The median change is `r fim_change_quartiles[2]` points (interquartile range (IQR) `r fim_change_quartiles[1]` to `r fim_change_quartiles[3]`). Changes range from `r fim_change_range[1]` to `r fim_change_range[2]` points.
+
+## (c) Paired t-test
+
+$$H_0: \mu_{\text{change}} = 0 \qquad H_1: \mu_{\text{change}} \neq 0$$
+
+```{r q2c-test}
+# Paired t-test; gives the same result as a one-sample t-test on fim_change
+fim_paired_test <- t.test(fim_change_data$fim_dis, fim_change_data$fim_adm, paired = TRUE)
+fim_mean_change <- unname(fim_paired_test$estimate)
+fim_change_ci <- fim_paired_test$conf.int
+n_fim_increased <- sum(fim_change_data$fim_change > 0)
+```
+
+```{r q2c-figure}
+ggplot(fim_change_data, aes(x = fim_change)) +
+  geom_histogram(binwidth = 5, boundary = 0, fill = "#0072B2", color = "white") +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_vline(xintercept = fim_mean_change, color = "#A63A50", linewidth = 1) +
+  labs(
+    title = "Figure 4. FIM change during inpatient rehabilitation",
+    subtitle = "Solid line: mean change. Dashed line: no change.",
+    x = "FIM change, discharge minus admission (points)",
+    y = "Number of participants"
+  )
+```
+
+FIM scores increased on average among the `r fmt_n(n_fim_cohort)` participants with both scores. The mean change was `r fmt_num(fim_mean_change, 1)` points (`r fmt_ci(fim_change_ci[1], fim_change_ci[2])`, `r fmt_p(fim_paired_test$p.value)`), which rejects the null hypothesis of no average change. `r fmt_pct(n_fim_increased / n_fim_cohort)` of these participants had a higher score at discharge.
+
+Because each participant has both an admission and a discharge score, I compared them with a paired t-test. The test assumes independent participants and roughly normal differences. Figure 4 shows a single-peaked distribution of change. The mean (`r fmt_num(fim_mean_change, 1)` points) and median (`r fim_change_quartiles[2]` points) are close, which suggests a roughly symmetric distribution. The large sample also makes the mean close to normal.
+
+## (d) Causation
+
+No, I cannot conclude that rehabilitation caused the increase. The study has no comparison group. I would need to know how FIM scores changed over the same period for comparable patients who did not receive inpatient rehabilitation. Without that, the increase may reflect natural recovery that would happen over time. Patients with low admission scores also tend to score higher on a second test by chance (regression to the mean). The cohort also includes only people who reached inpatient rehabilitation, not a representative sample of everyone with brain injury.
+
+## (e) GCS category, sex, age and FIM change
+
+```{r q2e-model}
+fim_change_model <- lm(fim_change ~ gcs + sex + age, data = fim_change_data)
+fim_change_coefs <- coef_table(fim_change_model)
+n_fim_change_model <- nobs(fim_change_model)
+fim_change_r2 <- summary(fim_change_model)$r.squared
+fim_age_per_step <- rescale_term(fim_change_coefs, "age", age_step)
+age_gain_drop <- -pick(fim_age_per_step, "age", "estimate")
+age_gain_drop_lower <- -pick(fim_age_per_step, "age", "upper")
+age_gain_drop_upper <- -pick(fim_age_per_step, "age", "lower")
+gcs_fim_profile <- fim_change_data %>%
+  filter(!is.na(gcs)) %>%
+  group_by(gcs) %>%
+  summarise(mean_fim_adm = mean(fim_adm), sd_change = sd(fim_change), .groups = "drop")
+kable(
+  format_coef_table(fim_change_coefs, digits = 2),
+  caption = "Table 7. Linear regression of FIM change (points) on GCS category, sex and age"
+)
+```
+
+```{r q2e-figure}
+fim_change_plot_data <- filter(fim_change_data, !is.na(gcs), !is.na(sex))
+ggplot(fim_change_plot_data, aes(x = gcs, y = fim_change, fill = sex)) +
+  geom_boxplot(outlier.alpha = 0.2) +
+  scale_fill_manual(values = sex_colors) +
+  labs(
+    title = "Figure 5. FIM change by GCS category and sex",
+    x = "GCS category",
+    y = "FIM change (points)",
+    fill = "Sex"
+  )
+```
+
+Larger FIM gains were associated with more severe injury, male sex and younger age. I fit a multiple linear regression of FIM change on GCS category, sex and age, using the `r fmt_n(n_fim_change_model)` participants with complete data (Table 7). Each estimate compares people who are alike on the other two variables. Compared with a Mild GCS category, a Moderate category was associated with a `r fmt_num(pick(fim_change_coefs, "gcsModerate", "estimate"), 1)` point larger gain (`r fmt_ci_p(fim_change_coefs, "gcsModerate", 1)`). A Severe category was associated with a `r fmt_num(pick(fim_change_coefs, "gcsSevere", "estimate"), 1)` point larger gain (`r fmt_ci_p(fim_change_coefs, "gcsSevere", 1)`). Males gained `r fmt_num(pick(fim_change_coefs, "sexMale", "estimate"), 1)` points more than females (`r fmt_ci_p(fim_change_coefs, "sexMale", 1)`). Each extra `r age_step` years of age was associated with a `r fmt_num(age_gain_drop, 1)` point smaller gain (`r fmt_ci(age_gain_drop_lower, age_gain_drop_upper)`, `r fmt_p(pick(fim_age_per_step, "age", "p_value"))`).
+
+For each estimate, the null hypothesis was no association with FIM change. The spread of FIM change was similar across GCS categories, with standard deviations from `r fmt_num(min(gcs_fim_profile$sd_change), 1)` to `r fmt_num(max(gcs_fim_profile$sd_change), 1)` points (Figure 5). That similarity supports the equal-variance assumption. The model explains only `r fmt_pct(fim_change_r2)` of the variation in FIM change (R²). Most of the differences between patients come from factors outside the model.
+
+I think severe injuries leave more room to improve because these patients start lower. Mean admission FIM was `r fmt_num(gcs_fim_profile$mean_fim_adm[gcs_fim_profile$gcs == "Severe"], 1)` points after a Severe category and `r fmt_num(gcs_fim_profile$mean_fim_adm[gcs_fim_profile$gcs == "Mild"], 1)` points after Mild.
+
+# Question 3. Model discharge function at comparable baseline function
+
+## (a) Analysis sample
+
+```{r q3a}
+discharge_cohort <- fim_cohort %>%
+  filter(!is.na(gcs), !is.na(sex), !is.na(age), !is.na(injury_year))
+n_discharge_cohort <- nrow(discharge_cohort)
+```
+
+The analysis includes `r fmt_n(n_discharge_cohort)` participants. All have both FIM scores and a recorded GCS category, sex, age and injury year.
+
+## (b) Log-linear regression of discharge FIM
+
+```{r q3b-fit}
+# Step 1: fit the full model (main effects plus every two-way interaction) and F test each interaction
+main_formula <- log(fim_dis) ~ fim_adm + gcs + age + sex + injury_year
+interaction_formula <- update(main_formula, . ~ .^2)
+n_predictors <- length(all.vars(main_formula)) - 1
+interaction_model <- lm(interaction_formula, data = discharge_cohort)
+interaction_tests <- drop1(interaction_model, test = "F")
+```
+
+```{r q3b-results-table}
+# Step 2: collect the F test results in one table with readable interaction names
+interaction_labels <- c(
+  "fim_adm:gcs" = "admission FIM by GCS category",
+  "fim_adm:age" = "admission FIM by age",
+  "fim_adm:sex" = "admission FIM by sex",
+  "fim_adm:injury_year" = "admission FIM by injury year",
+  "gcs:age" = "GCS category by age",
+  "gcs:sex" = "GCS category by sex",
+  "gcs:injury_year" = "GCS category by injury year",
+  "age:sex" = "age by sex",
+  "age:injury_year" = "age by injury year",
+  "sex:injury_year" = "sex by injury year"
+)
+interaction_table <- data.frame(
+  interaction = rownames(interaction_tests)[-1],
+  df = interaction_tests$Df[-1],
+  f_value = round(interaction_tests$`F value`[-1], 2),
+  p_value = interaction_tests$`Pr(>F)`[-1]
+)
+interaction_table$label <- unname(interaction_labels[interaction_table$interaction])
+```
+
+```{r q3b-text-values}
+# Step 3: values quoted in the text
+# Which interactions are significant at alpha, and which are not
+n_interactions_tested <- nrow(interaction_table)
+significant_rows <- interaction_table$p_value < alpha_level
+significant_labels <- interaction_table$label[significant_rows]
+n_significant_interactions <- length(significant_labels)
+year_rows <- grepl("injury_year", interaction_table$interaction)
+n_year_interactions <- sum(year_rows)
+other_nonsignificant_labels <- interaction_table$label[!significant_rows & !year_rows]
+# Which predictors take part in at least one significant interaction
+variable_labels <- c(
+  fim_adm = "admission FIM",
+  gcs = "GCS category",
+  age = "age",
+  sex = "sex",
+  injury_year = "injury year"
+)
+predictor_names <- all.vars(main_formula)[-1]
+significant_terms <- interaction_table$interaction[significant_rows]
+variables_in_significant <- unique(unlist(strsplit(significant_terms, ":")))
+predictors_without_interaction <- setdiff(predictor_names, variables_in_significant)
+# Estimates with 95% CIs for the two single-coefficient interactions
+# Log coefficient x 100 gives percentage points; age is rescaled to age_step years
+interaction_coefs <- coef_table(interaction_model)
+age_by_admission <- rescale_term(interaction_coefs, "fim_adm:age", 100 * age_step)
+sex_by_admission <- rescale_term(interaction_coefs, "fim_adm:sexMale", 100)
+# The male estimate is negative; flip the sign so the text can say "less"
+male_admission_less <- -pick(sex_by_admission, "fim_adm:sexMale", "estimate")
+male_admission_less_lower <- -pick(sex_by_admission, "fim_adm:sexMale", "upper")
+male_admission_less_upper <- -pick(sex_by_admission, "fim_adm:sexMale", "lower")
+```
+
+```{r q3b-display}
+# Step 4: Table 8
+interaction_display <- interaction_table %>%
+  mutate(p_value = sapply(p_value, fmt_p)) %>%
+  select(label, df, f_value, p_value)
+kable(
+  interaction_display,
+  col.names = c("Interaction", "df", "F", "p-value"),
+  caption = "Table 8. F tests for each two-way interaction in the full model"
+)
+```
+
+```{r q3b-predictions}
+# Figure 6 data
+# Ages and admission FIM range to plot
+age_profile <- round(quantile(discharge_cohort$age, probs = c(0.25, 0.5, 0.75)))
+admission_probs <- c(0.05, 0.9)
+admission_range <- round(quantile(discharge_cohort$fim_adm, probs = admission_probs))
+# Every combination of admission FIM, GCS category and age; sex and injury year held fixed
+prediction_grid <- expand.grid(
+  fim_adm = seq(admission_range[1], admission_range[2], by = 1),
+  gcs = levels(discharge_cohort$gcs),
+  age = age_profile,
+  sex = "Female",
+  injury_year = median(discharge_cohort$injury_year)
+)
+# Predict on the log scale, convert back to FIM points, and drop impossible values
+prediction_data <- prediction_grid %>%
+  mutate(
+    predicted_fim_dis = exp(predict(interaction_model, newdata = prediction_grid)),
+    age_label = factor(paste("Age", age), levels = paste("Age", age_profile))
+  ) %>%
+  filter(predicted_fim_dis <= fim_max)
+# Severe and Mild predictions side by side, to find where the lines cross
+severe_vs_mild <- prediction_data %>%
+  filter(gcs %in% c("Mild", "Severe")) %>%
+  select(fim_adm, age, gcs, predicted_fim_dis) %>%
+  pivot_wider(names_from = gcs, values_from = predicted_fim_dis)
+# Lowest admission FIM at which Severe predicts more than Mild, for each age
+crossover_by_age <- severe_vs_mild %>%
+  filter(Severe > Mild) %>%
+  group_by(age) %>%
+  summarise(crossover_fim = min(fim_adm), .groups = "drop")
+# Example predictions at the median age, at the lowest and highest admission FIM shown
+median_age_rows <- filter(severe_vs_mild, age == age_profile[2])
+low_admission_example <- filter(median_age_rows, fim_adm == admission_range[1])
+high_admission_example <- filter(median_age_rows, fim_adm == admission_range[2])
+```
+
+```{r q3b-figure-fit}
+ggplot(prediction_data, aes(x = fim_adm, y = predicted_fim_dis, color = gcs)) +
+  geom_line(linewidth = 1) +
+  facet_wrap(~ age_label) +
+  scale_color_manual(values = gcs_colors) +
+  labs(
+    title = "Figure 6. Predicted discharge FIM from the interaction model",
+    subtitle = paste0(
+      "Female, median injury year, ages at the 25th, 50th and 75th percentiles\n",
+      "Admission FIM from the ", 100 * admission_probs[1], "th to the ", 100 * admission_probs[2], "th percentile"
+    ),
+    x = "Admission FIM (points)",
+    y = "Predicted discharge FIM (points)",
+    color = "GCS category"
+  )
+```
+
+`r n_significant_interactions` of the `r n_interactions_tested` two-way interactions are statistically significant at &alpha; = `r alpha_level`: `r paste(significant_labels, collapse = ", ")` (Table 8). So every predictor except `r paste(variable_labels[predictors_without_interaction], collapse = " and ")` has at least one significant interaction. I found no evidence for `r paste(other_nonsignificant_labels, collapse = ", ")`, or any of the `r n_year_interactions` interactions with injury year. Figure 6 shows how the significant interactions work. A Severe category predicts a lower discharge FIM than Mild when admission FIM is low, but a higher one when admission FIM is high. At the median age of `r age_profile[2]`, Severe predicts `r fmt_num(low_admission_example$Severe, 1)` against `r fmt_num(low_admission_example$Mild, 1)` for Mild at an admission FIM of `r admission_range[1]`, and `r fmt_num(high_admission_example$Severe, 1)` against `r fmt_num(high_admission_example$Mild, 1)` at `r admission_range[2]`. The point where Severe overtakes Mild falls with age, from an admission FIM of `r first(crossover_by_age$crossover_fim)` at age `r first(crossover_by_age$age)` to `r last(crossover_by_age$crossover_fim)` at age `r last(crossover_by_age$age)`.
+
+I tested the interactions by adding all `r n_interactions_tested` two-way interactions among the `r n_predictors` predictors to the main model (Table 9). Each F test drops one interaction from this full model. Its null hypothesis is that all coefficients for that interaction are zero. For the two interactions with a single coefficient, each extra `r age_step` years of age makes each admission FIM point worth about `r fmt_num(pick(age_by_admission, "fim_adm:age", "estimate"), 2)` percentage points more in discharge FIM (`r fmt_ci_p(age_by_admission, "fim_adm:age", 2)`). For males, each admission FIM point is worth about `r fmt_num(male_admission_less, 2)` percentage points less than for females (`r fmt_ci(male_admission_less_lower, male_admission_less_upper, digits = 2)`, `r fmt_p(pick(sex_by_admission, "fim_adm:sexMale", "p_value"))`).
+
+```{r q3b-main-model}
+discharge_model <- lm(main_formula, data = discharge_cohort)
+discharge_coefs <- coef_table(discharge_model)
+discharge_r2 <- summary(discharge_model)$r.squared
+discharge_pct_values <- percent_change_table(discharge_coefs)
+kable(
+  format_coef_table(discharge_pct_values, digits = 2),
+  caption = "Table 9. Log-linear model of discharge FIM: percent difference for each term"
+)
+```
+
+The main model for the `r fmt_n(n_discharge_cohort)` participants from (a) uses Mild and Female as the reference categories (Table 9; R² = `r fmt_num(discharge_r2, 2)`). Each estimate is a percent difference in discharge FIM, with the other predictors held equal. For example, each extra admission FIM point is associated with `r fmt_num(pick(discharge_pct_values, "fim_adm", "estimate"), 2)`% higher discharge FIM (`r fmt_ci_p(discharge_pct_values, "fim_adm", 2)`). At the same admission FIM, a Severe category is associated with `r fmt_num(-pick(discharge_pct_values, "gcsSevere", "estimate"), 2)`% lower discharge FIM than Mild (`r fmt_ci(-pick(discharge_pct_values, "gcsSevere", "upper"), -pick(discharge_pct_values, "gcsSevere", "lower"), digits = 2)`, `r fmt_p(pick(discharge_pct_values, "gcsSevere", "p_value"))`).
+
+```{r q3b-figure-residuals}
+# Check the interaction model, because its F tests give the answer to (b)
+residual_data <- data.frame(fitted = fitted(interaction_model), residual = resid(interaction_model))
+residual_probs <- c(0.005, 0.995)
+residual_range <- quantile(residual_data$residual, probs = residual_probs)
+residual_coverage <- 100 * diff(residual_probs)
+# Patients discharged at the lowest FIM form the diagonal band in Figure 7
+n_discharge_at_floor <- sum(discharge_cohort$fim_dis == fim_min)
+ggplot(residual_data, aes(x = fitted, y = residual)) +
+  geom_point(alpha = 0.1, color = "#0072B2") +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(
+    title = "Figure 7. Residuals against fitted values, interaction model",
+    x = "Fitted log discharge FIM (log points)",
+    y = "Residual (log points)"
+  )
+```
+
+Figure 7 checks the model assumptions. The residuals center on zero, but their spread narrows as fitted values rise. The constant-variance assumption therefore holds poorly, and the p-values are approximate. The lower tail is also long. The middle `r residual_coverage`% of residuals lie between `r fmt_num(residual_range[1], 2)` and `r fmt_num(residual_range[2], 2)`. The diagonal band at the lower left comes from the `r n_discharge_at_floor` patients discharged at the lowest possible FIM of `r fim_min`.
+
+# Question 4. Model competitive employment at year one
+
+## (a) Eligible participants
+
+```{r q4a}
+employment_age_min <- 18
+employment_age_max <- 64
+employment_cohort <- filter(baseline, age >= employment_age_min, age <= employment_age_max, employed_pre == 1)
+n_employment_eligible <- nrow(employment_cohort)
+```
+
+`r fmt_n(n_employment_eligible)` participants were `r employment_age_min` to `r employment_age_max` years old at injury and competitively employed when the injury occurred.
+
+## (b) Year 1 follow-up
+
+```{r q4b}
+year1_rows <- filter(followup, visit == 1)
+employment_year1 <- left_join(employment_cohort, year1_rows, by = "study_id")
+# The left join keeps every eligible participant; status is NA when no year 1 row exists
+n_year1_row <- sum(!is.na(employment_year1$status))
+n_year1_expired <- sum(employment_year1$status == "Expired", na.rm = TRUE)
+n_year1_recorded <- sum(!is.na(employment_year1$employed_fu))
+```
+
+Of the `r fmt_n(n_employment_eligible)` eligible participants, `r fmt_n(n_year1_row)` had a year 1 follow-up row. `r fmt_n(n_year1_expired)` were recorded as Expired at year 1. `r fmt_n(n_year1_recorded)` had a recorded year 1 employment status.
+
+## (c) Competitive employment at year 1
+
+```{r q4c}
+n_year1_employed <- sum(employment_year1$employed_fu == 1, na.rm = TRUE)
+pct_year1_employed <- n_year1_employed / n_year1_recorded
+employed_ci <- wilson_ci(n_year1_employed, n_year1_recorded)
+# Range for unknown statuses: deaths leave the denominator; unknowns count as all not employed (lower) or all employed (upper)
+n_alive_or_unknown <- n_employment_eligible - n_year1_expired
+n_unresolved <- n_alive_or_unknown - n_year1_recorded
+lower_bound <- n_year1_employed / n_alive_or_unknown
+upper_bound <- (n_year1_employed + n_unresolved) / n_alive_or_unknown
+```
+
+Among the `r fmt_n(n_year1_recorded)` participants with a recorded status, `r fmt_n(n_year1_employed)` (`r fmt_pct(pct_year1_employed)`) were competitively employed at year 1 (Wilson `r fmt_ci(100 * employed_ci[1], 100 * employed_ci[2])`%). The estimate applies to working-age adults employed before injury who reached TBIMS inpatient rehabilitation.
+
+`r fmt_n(n_unresolved)` eligible survivors had no recorded status. If all of them were employed, the percentage would be `r fmt_pct(upper_bound)`. If none were employed, it would be `r fmt_pct(lower_bound)`. The true rate has to fall somewhere in that range.
+
+## (d) Employment by GCS category, sex and age
+
+```{r q4d-groups}
+age_breaks <- c(18, 30, 45, 65)
+age_group_labels <- c("18-29", "30-44", "45-64")
+employment_known <- employment_year1 %>%
+  filter(!is.na(employed_fu)) %>%
+  mutate(age_group = cut(age, breaks = age_breaks, right = FALSE, labels = age_group_labels))
+n_employment_known <- nrow(employment_known)
+# Discharge FIM split into quarters; labels give each quarter's FIM range
+fim_breaks <- round(quantile(employment_known$fim_dis, probs = seq(0, 1, 0.25), na.rm = TRUE))
+fim_group_labels <- paste0(c(fim_breaks[1], fim_breaks[2:4] + 1), "-", fim_breaks[2:5])
+employment_with_fim_group <- mutate(
+  employment_known,
+  fim_group = cut(fim_dis, breaks = fim_breaks, include.lowest = TRUE, labels = fim_group_labels)
+)
+gcs_employment <- group_employment(employment_known, "gcs")
+sex_employment <- group_employment(employment_known, "sex")
+age_employment <- group_employment(employment_known, "age_group")
+fim_employment <- group_employment(employment_with_fim_group, "fim_group")
+gcs_chisq <- chisq.test(table(employment_known$gcs, employment_known$employed_fu))
+age_chisq <- chisq.test(table(employment_known$age_group, employment_known$employed_fu))
+# Two-sample test of proportions gives the female minus male difference with a 95% CI
+sex_test <- prop.test(sex_employment$employed, sex_employment$recorded, correct = FALSE)
+sex_difference <- 100 * (sex_employment$percent[1] - sex_employment$percent[2])
+sex_difference_ci <- 100 * sex_test$conf.int
+group_table <- bind_rows(gcs_employment, sex_employment, age_employment, fim_employment)
+group_display <- group_table %>%
+  mutate(percent = fmt_pct(percent), ci = paste(fmt_num(100 * lower, 1), "to", fmt_num(100 * upper, 1))) %>%
+  select(variable, group, employed, recorded, percent, ci)
+kable(
+  group_display,
+  col.names = c("Variable", "Group", "Employed", "Recorded", "Percent", "Wilson 95% CI (%)"),
+  caption = "Table 10. Competitive employment at year 1 by group"
+)
+```
+
+```{r q4d-figure, fig.height = 6}
+# Keep the groups and panels in table order
+group_plot_data <- mutate(
+  group_table,
+  group = factor(group, levels = unique(group)),
+  variable = factor(variable, levels = unique(variable))
+)
+ggplot(group_plot_data, aes(x = group, y = 100 * percent)) +
+  geom_col(width = 0.7, fill = "#0072B2") +
+  geom_errorbar(aes(ymin = 100 * lower, ymax = 100 * upper), width = 0.2) +
+  facet_wrap(~ variable, scales = "free_x", ncol = 2) +
+  labs(
+    title = "Figure 8. Competitive employment at year 1 by group (bars: 95% CI)",
+    x = "Group",
+    y = "Competitively employed (%)"
+  )
+```
+
+Yes, the percentage employed at year 1 differs significantly by GCS category, but I found no evidence of a difference by sex or age group. The comparisons use the `r fmt_n(n_employment_known)` eligible participants with a recorded year 1 status. Employment was `r fmt_group(gcs_employment, "Mild")` after a Mild category, `r fmt_group(gcs_employment, "Moderate")` after Moderate and `r fmt_group(gcs_employment, "Severe")` after Severe (chi-square test, `r fmt_p(gcs_chisq$p.value)`; Table 10, Figure 8). Females were employed at `r fmt_group(sex_employment, "Female")` and males at `r fmt_group(sex_employment, "Male")`. The difference was `r fmt_num(sex_difference, 1)` percentage points (`r fmt_ci(sex_difference_ci[1], sex_difference_ci[2])`, `r fmt_p(sex_test$p.value)`). By age group, employment was `r fmt_group(age_employment, age_group_labels[1])` for ages `r age_group_labels[1]`, `r fmt_group(age_employment, age_group_labels[2])` for ages `r age_group_labels[2]` and `r fmt_group(age_employment, age_group_labels[3])` for ages `r age_group_labels[3]` (chi-square test, `r fmt_p(age_chisq$p.value)`).
+
+A chi-square test fits each comparison because both the group and the outcome are categories and the expected counts are large. The null hypothesis was equal employment across groups.
+
+```{r q4d-model}
+employment_model <- glm(employed_fu ~ gcs + sex + age, family = binomial, data = employment_known)
+employment_coefs <- coef_table(employment_model, exponentiate = TRUE)
+n_employment_model <- nobs(employment_model)
+kable(
+  format_coef_table(employment_coefs, digits = 3),
+  caption = "Table 11. Logistic regression of year 1 competitive employment: odds ratios (OR)"
+)
+```
+
+The chi-square tests look at one variable at a time. To check whether each association holds when the other two are taken into account, I also fit a logistic regression with all three variables, with age as a continuous measure (n = `r fmt_n(n_employment_model)` with a recorded GCS category and sex; Table 11). Compared with Mild, a Severe category has an odds ratio (OR) of `r fmt_num(pick(employment_coefs, "gcsSevere", "estimate"), 2)` (`r fmt_ci_p(employment_coefs, "gcsSevere", 2)`). In that adjusted model, each extra year of age has an OR of `r fmt_num(pick(employment_coefs, "age", "estimate"), 3)` (`r fmt_ci_p(employment_coefs, "age", 3)`). So the adjusted model also shows no evidence of an association with age.
+
+```{r q4d-discharge}
+# Discharge FIM and employment: alone, then with GCS category, sex and age
+fim_only_model <- glm(employed_fu ~ fim_dis, family = binomial, data = employment_known)
+fim_adjusted_model <- glm(employed_fu ~ fim_dis + gcs + sex + age, family = binomial, data = employment_known)
+# Odds ratios per fim_step points of discharge FIM
+fim_only_or <- rescale_term(coef_table(fim_only_model, exponentiate = TRUE), "fim_dis", fim_step, ratio = TRUE)
+fim_adjusted_or <- rescale_term(coef_table(fim_adjusted_model, exponentiate = TRUE), "fim_dis", fim_step, ratio = TRUE)
+n_fim_only_model <- nobs(fim_only_model)
+n_fim_adjusted_model <- nobs(fim_adjusted_model)
+```
+
+Higher discharge FIM was also associated with higher competitive employment at year 1. Employment rose from `r fmt_group(fim_employment, fim_group_labels[1])` in the lowest quarter of discharge FIM (`r fim_group_labels[1]` points) to `r fmt_group(fim_employment, fim_group_labels[4])` in the highest quarter (`r fim_group_labels[4]` points; Table 10, Figure 8). Each extra `r fim_step` points of discharge FIM was associated with `r fmt_num(pick(fim_only_or, "fim_dis", "estimate"), 2)` times the odds of employment (`r fmt_ci_p(fim_only_or, "fim_dis", 2)`; n = `r fmt_n(n_fim_only_model)` with a discharge FIM). With GCS category, sex and age added, the odds ratio was `r fmt_num(pick(fim_adjusted_or, "fim_dis", "estimate"), 2)` (`r fmt_ci_p(fim_adjusted_or, "fim_dis", 2)`; n = `r fmt_n(n_fim_adjusted_model)`).
+
+# Question 5. Compare longitudinal disability patterns
+
+## (a) DRS change across years 1, 2 and 5
+
+```{r q5a-describe}
+drs_rows <- followup_linked %>%
+  filter(!is.na(drs)) %>%
+  mutate(visit_factor = factor(visit))
+drs_summary <- drs_rows %>%
+  group_by(visit) %>%
+  summarise(
+    participants = n(),
+    mean = round(mean(drs), 2),
+    sd = round(sd(drs), 2),
+    median = median(drs),
+    q1 = quantile(drs, 0.25),
+    q3 = quantile(drs, 0.75),
+    .groups = "drop"
+  )
+kable(
+  drs_summary,
+  col.names = c("Year", "Participants", "Mean", "SD", "Median", "25th percentile", "75th percentile"),
+  caption = "Table 12. DRS scores by follow-up year"
+)
+```
+
+```{r q5a-model}
+# A random intercept for each participant accounts for repeated scores from the same person
+drs_time_model <- lme(drs ~ visit_factor, random = ~ 1 | study_id, data = drs_rows)
+drs_time_coefs <- lme_table(drs_time_model)
+n_drs_participants <- n_distinct(drs_rows$study_id)
+kable(
+  format_coef_table(drs_time_coefs, digits = 2),
+  caption = "Table 13. Linear mixed model of DRS score by follow-up year"
+)
+```
+
+```{r q5a-dropout}
+# Year 1 scores, split by whether the same person also has a year 5 score
+year1_scores <- filter(drs_rows, visit == 1)
+year5_scores <- filter(drs_rows, visit == max(visit_years))
+has_year5 <- year1_scores$study_id %in% year5_scores$study_id
+n_with_year5 <- sum(has_year5)
+n_without_year5 <- sum(!has_year5)
+year1_mean_with_year5 <- mean(year1_scores$drs[has_year5])
+year1_mean_without_year5 <- mean(year1_scores$drs[!has_year5])
+year5_mean_same_people <- mean(year5_scores$drs[year5_scores$study_id %in% year1_scores$study_id])
+# Share of the people with no year 5 score who were recorded as Expired
+expired_ids <- followup$study_id[followup$status == "Expired"]
+pct_without_year5_died <- mean(year1_scores$study_id[!has_year5] %in% expired_ids)
+raw_mean_year1 <- drs_summary$mean[drs_summary$visit == 1]
+raw_mean_year5 <- drs_summary$mean[drs_summary$visit == max(visit_years)]
+```
+
+```{r q5a-figure}
+drs_year_plot_data <- drs_rows %>%
+  group_by(visit) %>%
+  summarise_drs_ci()
+ggplot(drs_year_plot_data, aes(x = visit, y = mean_drs)) +
+  geom_line(linewidth = 1, color = "#0072B2") +
+  geom_point(size = 3, color = "#0072B2") +
+  geom_errorbar(aes(ymin = lower, ymax = upper), width = 0.15) +
+  scale_x_continuous(breaks = visit_years) +
+  labs(
+    title = "Figure 9. Mean DRS score by follow-up year (bars: 95% CI)",
+    x = "Years after injury",
+    y = paste0("Mean DRS score (points, 0 to ", drs_max, ")")
+  )
+```
+
+DRS scores fell slightly from year 1 to year 2, and I found no evidence of a change from year 1 to year `r max(visit_years)` within the same participants. The median score was `r drs_summary$median[1]` at every year (Table 12). In a linear mixed model, the mean score at year 2 was `r fmt_num(abs(pick(drs_time_coefs, "visit_factor2", "estimate")), 2)` points lower than at year 1 (`r fmt_ci_p(drs_time_coefs, "visit_factor2", 2)`; Table 13). The year `r max(visit_years)` difference was `r fmt_num(pick(drs_time_coefs, "visit_factor5", "estimate"), 2)` points (`r fmt_ci_p(drs_time_coefs, "visit_factor5", 2)`). Both tests compare against a null hypothesis of no change from year 1.
+
+Figure 9 shows a lower raw mean at year `r max(visit_years)` (`r fmt_num(raw_mean_year5, 2)`) than at year 1 (`r fmt_num(raw_mean_year1, 2)`), but the two means come from different people. The `r fmt_n(n_without_year5)` participants with a year 1 score but no year `r max(visit_years)` score had more disability at year 1 (mean `r fmt_num(year1_mean_without_year5, 2)`) than the `r fmt_n(n_with_year5)` scored at both visits (mean `r fmt_num(year1_mean_with_year5, 2)`), and `r fmt_pct(pct_without_year5_died, 0)` of them had died. Among the `r fmt_n(n_with_year5)` scored at both visits, the mean barely moved, from `r fmt_num(year1_mean_with_year5, 2)` to `r fmt_num(year5_mean_same_people, 2)`. Year `r max(visit_years)` scores describe survivors who completed the year `r max(visit_years)` visit.
+
+I chose a linear mixed model with a random intercept for each participant, since the same people give up to `r length(visit_years)` scores. The model uses all `r fmt_n(nrow(drs_rows))` scores from `r fmt_n(n_drs_participants)` participants with at least one DRS score, including people who missed a visit, as long as the missed visits relate to things in the data. DRS scores are right-skewed, but the large sample supports inference on means.
+
+```{r q5a-same-method}
+# One row per participant with year 1 and year 5 scores and methods side by side
+drs_pairs <- drs_rows %>%
+  filter(visit %in% c(1, 5)) %>%
+  select(study_id, visit, drs, drs_method) %>%
+  pivot_wider(names_from = visit, values_from = c(drs, drs_method)) %>%
+  filter(!is.na(drs_1), !is.na(drs_5)) %>%
+  mutate(drs_change = drs_5 - drs_1)
+# Keep pairs scored with the same DRS version
+same_method_pairs <- filter(drs_pairs, drs_method_1 == drs_method_5)
+all_pairs_test <- t.test(drs_pairs$drs_change)
+same_method_test <- t.test(same_method_pairs$drs_change)
+```
+
+Comparing only scores from the same method does not change the conclusion. Among `r fmt_n(nrow(drs_pairs))` participants with both year 1 and year 5 scores, the mean change was `r fmt_num(all_pairs_test$estimate, 2)` points (`r fmt_ci(all_pairs_test$conf.int[1], all_pairs_test$conf.int[2], digits = 2)`, `r fmt_p(all_pairs_test$p.value)`). Among the `r fmt_n(nrow(same_method_pairs))` pairs scored by the same method, the mean change was `r fmt_num(same_method_test$estimate, 2)` points (`r fmt_ci(same_method_test$conf.int[1], same_method_test$conf.int[2], digits = 2)`, `r fmt_p(same_method_test$p.value)`).
+
+## (b) GCS category, sex, age and DRS scores
+
+```{r q5b-model}
+drs_adjusted_rows <- filter(drs_rows, !is.na(gcs), !is.na(sex))
+drs_adjusted_model <- lme(drs ~ visit_factor + gcs + sex + age, random = ~ 1 | study_id, data = drs_adjusted_rows)
+drs_adjusted_coefs <- lme_table(drs_adjusted_model)
+drs_age_per_step <- rescale_term(drs_adjusted_coefs, "age", age_step)
+n_drs_adjusted_participants <- n_distinct(drs_adjusted_rows$study_id)
+kable(
+  format_coef_table(drs_adjusted_coefs, digits = 3),
+  caption = "Table 14. Linear mixed model of DRS score by year, GCS category, sex and age"
+)
+```
+
+```{r q5b-figure}
+drs_gcs_plot_data <- drs_adjusted_rows %>%
+  group_by(visit, gcs) %>%
+  summarise_drs_ci()
+ggplot(drs_gcs_plot_data, aes(x = visit, y = mean_drs, color = gcs)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 3) +
+  geom_errorbar(aes(ymin = lower, ymax = upper), width = 0.15) +
+  scale_x_continuous(breaks = visit_years) +
+  scale_color_manual(values = gcs_colors) +
+  labs(
+    title = "Figure 10. Mean DRS score by follow-up year and GCS category (bars: 95% CI)",
+    x = "Years after injury",
+    y = paste0("Mean DRS score (points, 0 to ", drs_max, ")"),
+    color = "GCS category"
+  )
+```
+
+Greater injury severity and older age are associated with higher DRS scores, and I found no evidence of a difference by sex. I added GCS category, sex and age to the mixed model, using the `r fmt_n(n_drs_adjusted_participants)` participants with a DRS score and a recorded GCS category and sex (Table 14). Compared with Mild, a Severe category is associated with a `r fmt_num(pick(drs_adjusted_coefs, "gcsSevere", "estimate"), 2)` point higher score (`r fmt_ci_p(drs_adjusted_coefs, "gcsSevere", 2)`). A Moderate category is associated with a `r fmt_num(pick(drs_adjusted_coefs, "gcsModerate", "estimate"), 2)` point higher score (`r fmt_ci_p(drs_adjusted_coefs, "gcsModerate", 2)`). Each extra `r age_step` years of age is associated with a `r fmt_num(pick(drs_age_per_step, "age", "estimate"), 2)` point higher score (`r fmt_ci_p(drs_age_per_step, "age", 2)`). Males differ from females by `r fmt_num(pick(drs_adjusted_coefs, "sexMale", "estimate"), 2)` points (`r fmt_ci_p(drs_adjusted_coefs, "sexMale", 2)`). Figure 10 shows the Severe group with the highest mean score at every year. The model assumes the effects of GCS category, sex and age stay the same across years.
+
+## (c) Deaths at each follow-up visit
+
+```{r q5c}
+expired_counts <- followup %>%
+  filter(status == "Expired") %>%
+  count(visit, name = "expired")
+kable(expired_counts, col.names = c("Year", "Participants recorded as Expired"), caption = "Table 15. Participants recorded as Expired at each follow-up visit")
+```
+
+`r fmt_n(expired_counts$expired[expired_counts$visit == 1])` participants were recorded as Expired at year 1, `r fmt_n(expired_counts$expired[expired_counts$visit == 2])` at year 2 and `r fmt_n(expired_counts$expired[expired_counts$visit == 5])` at year 5 (Table 15). Each participant appears as Expired only once. A year 5 count covers deaths between year 2 and year 5.
+
+## (d) GCS category, sex, age and survival
+
+```{r q5d-data}
+known_alive_statuses <- c("Followed", "Refused", "Incarcerated", "Withdrew")
+# First visit at which each participant was recorded as Expired
+first_death <- followup %>%
+  filter(status == "Expired") %>%
+  group_by(study_id) %>%
+  summarise(death_year = min(visit), .groups = "drop")
+# Last visit with a status showing the participant was alive
+last_alive <- followup %>%
+  filter(status %in% known_alive_statuses) %>%
+  group_by(study_id) %>%
+  summarise(last_alive_year = max(visit), .groups = "drop")
+survival_data <- baseline %>%
+  select(study_id, gcs, sex, age) %>%
+  left_join(first_death, by = "study_id") %>%
+  left_join(last_alive, by = "study_id") %>%
+  mutate(
+    died = as.integer(!is.na(death_year)),
+    # Survival time: first Expired visit if the participant died, else the last visit known alive
+    time_years = ifelse(died == 1, death_year, last_alive_year)
+  ) %>%
+  # Drop participants with no visit showing death or survival
+  filter(!is.na(time_years))
+n_survival <- nrow(survival_data)
+n_survival_deaths <- sum(survival_data$died)
+gcs_median_age <- survival_data %>%
+  filter(!is.na(gcs)) %>%
+  group_by(gcs) %>%
+  summarise(median_age = median(age), .groups = "drop")
+sex_median_age <- survival_data %>%
+  filter(!is.na(sex)) %>%
+  group_by(sex) %>%
+  summarise(median_age = median(age), .groups = "drop")
+```
+
+```{r q5d-km}
+km_fit <- survfit(Surv(time_years, died) ~ gcs, data = survival_data)
+km_plot_data <- km_data(km_fit)
+logrank_test <- survdiff(Surv(time_years, died) ~ gcs, data = survival_data)
+logrank_p <- pchisq(logrank_test$chisq, df = length(logrank_test$n) - 1, lower.tail = FALSE)
+# Kaplan-Meier survival and 95% CI at the last follow-up year
+# Cox models with one variable at a time (no adjustment)
+sex_only_cox <- coxph(Surv(time_years, died) ~ sex, data = survival_data)
+age_only_cox <- coxph(Surv(time_years, died) ~ age, data = survival_data)
+sex_only_coefs <- cox_table(sex_only_cox)
+age_only_per_step <- rescale_term(cox_table(age_only_cox), "age", age_step, ratio = TRUE)
+km_final_year <- summary(km_fit, times = max(visit_years))
+km_final_table <- data.frame(
+  group = sub("^[^=]+=", "", km_final_year$strata),
+  percent = km_final_year$surv,
+  lower = km_final_year$lower,
+  upper = km_final_year$upper
+)
+ggplot(km_plot_data, aes(x = time, y = 100 * surv, color = group)) +
+  geom_step(linewidth = 1) +
+  scale_x_continuous(breaks = c(0, visit_years)) +
+  scale_color_manual(values = gcs_colors) +
+  labs(
+    title = "Figure 11. Kaplan-Meier survival by GCS category",
+    x = "Years after injury",
+    y = "Estimated survival (%)",
+    color = "GCS category"
+  )
+```
+
+The answers for GCS category and sex depend on whether the other variables are taken into account. The answer for age does not. Without adjustment, survival is lowest after a Mild category, and I found no evidence of a difference by sex. After adjustment, I found no evidence of a difference by GCS category, and males have lower survival than females. Older age is associated with lower survival either way.
+
+I built a survival time for each participant from the visit year of the first Expired row, or the last visit with a status showing the person was alive. The analysis includes the `r fmt_n(n_survival)` baseline participants with such a status, and `r fmt_n(n_survival_deaths)` of them died.
+
+Without adjustment, survival differed by GCS category (Figure 11; log-rank test, `r fmt_p(logrank_p)`). Estimated survival to year `r max(visit_years)` was `r fmt_group(km_final_table, "Mild")` after a Mild category, `r fmt_group(km_final_table, "Moderate")` after Moderate and `r fmt_group(km_final_table, "Severe")` after Severe. Cox models with one variable at a time gave a hazard ratio (HR) for males of `r fmt_num(pick(sex_only_coefs, "sexMale", "estimate"), 2)` compared with females (`r fmt_ci_p(sex_only_coefs, "sexMale", 2)`), and an HR of `r fmt_num(pick(age_only_per_step, "age", "estimate"), 2)` for each extra `r age_step` years of age (`r fmt_ci_p(age_only_per_step, "age", 2)`).
+
+```{r q5d-cox}
+cox_model <- coxph(Surv(time_years, died) ~ gcs + sex + age, data = survival_data)
+cox_coefs <- cox_table(cox_model)
+cox_age_per_step <- rescale_term(cox_coefs, "age", age_step, ratio = TRUE)
+n_cox <- cox_model$n
+# Test of the proportional hazards assumption
+ph_test <- cox.zph(cox_model)
+ph_global_p <- ph_test$table["GLOBAL", "p"]
+kable(
+  format_coef_table(cox_coefs, digits = 3),
+  caption = "Table 16. Cox proportional hazards model of death: hazard ratios (HR)"
+)
+```
+
+With adjustment, a Cox proportional hazards model gives HRs with age, sex and GCS category held equal (n = `r fmt_n(n_cox)` with a recorded GCS category and sex; Table 16). Compared with Mild, a Moderate category has an HR of `r fmt_num(pick(cox_coefs, "gcsModerate", "estimate"), 2)` (`r fmt_ci_p(cox_coefs, "gcsModerate", 2)`), and a Severe category has an HR of `r fmt_num(pick(cox_coefs, "gcsSevere", "estimate"), 2)` (`r fmt_ci_p(cox_coefs, "gcsSevere", 2)`). Each extra `r age_step` years of age has an HR of `r fmt_num(pick(cox_age_per_step, "age", "estimate"), 2)` (`r fmt_ci_p(cox_age_per_step, "age", 2)`). Males have an HR of `r fmt_num(pick(cox_coefs, "sexMale", "estimate"), 2)` compared with females (`r fmt_ci_p(cox_coefs, "sexMale", 2)`). Each HR tests the null hypothesis of equal hazards (HR = 1).
+
+The two answers most likely differ because of age. The median age was `r gcs_median_age$median_age[gcs_median_age$gcs == "Mild"]` years in the Mild group and `r gcs_median_age$median_age[gcs_median_age$gcs == "Severe"]` years in the Severe group, and females were older than males (median `r sex_median_age$median_age[sex_median_age$sex == "Female"]` against `r sex_median_age$median_age[sex_median_age$sex == "Male"]` years). Older age carries a much higher risk of death. Once age is held equal, the GCS difference disappears and the higher risk for males appears. The Cox model allows for censoring and assumes proportional hazards. The global test of that assumption gave `r fmt_p(ph_global_p)`.
+
+# Question 6. Conclusion for the rehabilitation team
+
+```{r q6-values}
+severe_discharge_pct <- abs(pick(discharge_pct_values, "gcsSevere", "estimate"))
+fim_or_employment <- pick(fim_only_or, "fim_dis", "estimate")
+severe_drs_difference <- pick(drs_adjusted_coefs, "gcsSevere", "estimate")
+```
+
+The audit (Question 1) linked all `r fmt_n(n_rows_after_join)` follow-up rows to baseline records for participants injured in `r min(baseline$injury_year)` to `r max(baseline$injury_year)`. The paired FIM analysis (Question 2) found that FIM rose by a mean of `r fmt_num(fim_mean_change, 1)` points from admission to discharge (`r fmt_ci(fim_change_ci[1], fim_change_ci[2])`). The discharge model (Question 3) showed that, at the same admission FIM, a Severe GCS category was associated with `r fmt_num(severe_discharge_pct, 1)`% lower discharge FIM than Mild. In the employment analysis (Question 4), each extra `r fim_step` points of discharge FIM was associated with `r fmt_num(fim_or_employment, 2)` times the odds of competitive employment at year 1. In the disability analysis (Question 5), a Severe GCS category was associated with DRS scores `r fmt_num(severe_drs_difference, 2)` points higher than Mild.
+
+All of these results are associations, not proof of cause. Without a comparison group, the FIM gain may partly reflect natural recovery or regression to the mean rather than rehabilitation. Discharge FIM and employment may both reflect other patient differences.
+
+Four features affect interpretation. Rehabilitation entry limits who the results describe: the cohort includes only people who reached inpatient rehabilitation, not everyone with brain injury. The cohort era matters because the injuries date from before TBIMS stopped requiring FIM collection, and care may have changed since. Missing outcomes widen the employment estimate: `r fmt_n(n_unresolved)` eligible survivors had no year 1 status, leaving the true rate between `r fmt_pct(lower_bound)` and `r fmt_pct(upper_bound)`. Deaths shape later results: `r fmt_n(n_survival_deaths)` participants died, and people without a year `r max(visit_years)` score had more disability at year 1, leaving healthier survivors in later results.
+
+# Appendix: helper functions
+
+The setup section runs these functions before any analysis.
+
+- `fmt_n()` adds thousands separators to a count.
+- `fmt_p()` formats a p-value and reports very small values as an inequality.
+- `fmt_ci()` formats a 95% confidence interval as "95% CI lower to upper".
+- `fmt_num()` formats a number with a fixed number of decimal places.
+- `fmt_pct()` formats a proportion as a percentage.
+- `fmt_pct_ci()` formats a proportion with its 95% CI.
+- `wilson_ci()` computes a Wilson 95% confidence interval for a proportion.
+- `coef_table()` builds a table of estimates, 95% CIs and p-values from a linear or logistic model.
+- `lme_table()` builds the same table from a linear mixed model.
+- `cox_table()` builds a table of hazard ratios from a Cox model.
+- `pick()` pulls one value for one term from a coefficient table.
+- `fmt_ci_p()` formats the 95% CI and p-value for one term of a coefficient table.
+- `rescale_term()` rescales one term to a larger unit, such as per 10 years of age.
+- `format_coef_table()` formats a coefficient table for display.
+- `percent_change_table()` converts log-scale coefficients to percent differences.
+- `group_employment()` computes the percentage employed with a Wilson CI for each group.
+- `fmt_group()` formats one group's percentage and 95% CI from a group table.
+- `summarise_drs_ci()` computes the mean DRS score and its 95% CI for each group.
+- `km_data()` converts a Kaplan-Meier fit into a data frame for plotting.
+
+```{r helpers, eval = FALSE}
+# Add thousands separators to a count
+fmt_n <- function(x) {
+  format(x, big.mark = ",", scientific = FALSE, trim = TRUE)
+}
+
+# Format a p-value; report values below 0.001 as an inequality
+fmt_p <- function(p) {
+  if (p < 0.001) {
+    return("p < 0.001")
+  }
+  paste0("p = ", formatC(p, digits = 3, format = "f"))
+}
+
+# Format a 95% confidence interval as "95% CI lower to upper"
+fmt_ci <- function(lower, upper, digits = 1) {
+  lower_text <- formatC(lower, digits = digits, format = "f")
+  upper_text <- formatC(upper, digits = digits, format = "f")
+  paste0("95% CI ", lower_text, " to ", upper_text)
+}
+
+# Format a number with a fixed number of decimal places
+fmt_num <- function(x, digits = 2) {
+  formatC(x, digits = digits, format = "f")
+}
+
+# Format a proportion as a percentage with one decimal place
+fmt_pct <- function(x, digits = 1) {
+  paste0(formatC(100 * x, digits = digits, format = "f"), "%")
+}
+
+# Format a proportion with its 95% CI, all as percentages
+fmt_pct_ci <- function(estimate, lower, upper) {
+  paste0(fmt_pct(estimate), " (", fmt_ci(100 * lower, 100 * upper), ")")
+}
+
+# Compute a Wilson 95% confidence interval for a proportion
+wilson_ci <- function(successes, trials) {
+  test_result <- prop.test(successes, trials, correct = FALSE)
+  as.numeric(test_result$conf.int)
+}
+
+# Build a table of estimates, 95% CIs and p-values from an lm or glm model
+coef_table <- function(model, exponentiate = FALSE) {
+  coef_matrix <- coef(summary(model))
+  if (inherits(model, "glm")) {
+    ci_matrix <- confint.default(model)
+  } else {
+    ci_matrix <- confint(model)
+  }
+  result <- data.frame(
+    term = rownames(coef_matrix),
+    estimate = coef_matrix[, 1],
+    lower = ci_matrix[, 1],
+    upper = ci_matrix[, 2],
+    p_value = coef_matrix[, 4],
+    row.names = NULL
+  )
+  if (exponentiate) {
+    result$estimate <- exp(result$estimate)
+    result$lower <- exp(result$lower)
+    result$upper <- exp(result$upper)
+  }
+  result
+}
+
+# Build a table of estimates, 95% CIs and p-values from an nlme::lme model
+lme_table <- function(model) {
+  fixed_table <- summary(model)$tTable
+  ci_matrix <- intervals(model, which = "fixed")$fixed
+  data.frame(
+    term = rownames(fixed_table),
+    estimate = fixed_table[, "Value"],
+    lower = ci_matrix[, "lower"],
+    upper = ci_matrix[, "upper"],
+    p_value = fixed_table[, "p-value"],
+    row.names = NULL
+  )
+}
+
+# Build a table of hazard ratios, 95% CIs and p-values from a Cox model
+cox_table <- function(model) {
+  model_summary <- summary(model)
+  data.frame(
+    term = rownames(model_summary$conf.int),
+    estimate = model_summary$conf.int[, "exp(coef)"],
+    lower = model_summary$conf.int[, "lower .95"],
+    upper = model_summary$conf.int[, "upper .95"],
+    p_value = model_summary$coefficients[, "Pr(>|z|)"],
+    row.names = NULL
+  )
+}
+
+# Pull one value for one term from a coefficient table
+pick <- function(table, term_name, column) {
+  table[table$term == term_name, column]
+}
+
+# Format the 95% CI and p-value for one term of a coefficient table
+fmt_ci_p <- function(table, term_name, digits = 2) {
+  lower <- pick(table, term_name, "lower")
+  upper <- pick(table, term_name, "upper")
+  p_value <- pick(table, term_name, "p_value")
+  paste0(fmt_ci(lower, upper, digits), ", ", fmt_p(p_value))
+}
+
+# Rescale one term to a larger unit; ratios (OR, HR) are raised to the power, slopes are multiplied
+rescale_term <- function(table, term_name, multiplier, ratio = FALSE) {
+  row <- table[table$term == term_name, ]
+  if (ratio) {
+    row$estimate <- row$estimate^multiplier
+    row$lower <- row$lower^multiplier
+    row$upper <- row$upper^multiplier
+  } else {
+    row$estimate <- row$estimate * multiplier
+    row$lower <- row$lower * multiplier
+    row$upper <- row$upper * multiplier
+  }
+  row
+}
+
+# Format a coefficient table with readable term names for display
+format_coef_table <- function(table, digits = 2, labels = term_labels) {
+  data.frame(
+    Term = unname(labels[table$term]),
+    Estimate = round(table$estimate, digits),
+    `95% CI` = paste(round(table$lower, digits), "to", round(table$upper, digits)),
+    `p-value` = sapply(table$p_value, fmt_p),
+    check.names = FALSE
+  )
+}
+
+# Convert log-scale coefficients to percent differences, dropping the intercept
+percent_change_table <- function(table) {
+  slopes <- table[table$term != "(Intercept)", ]
+  slopes$estimate <- 100 * (exp(slopes$estimate) - 1)
+  slopes$lower <- 100 * (exp(slopes$lower) - 1)
+  slopes$upper <- 100 * (exp(slopes$upper) - 1)
+  slopes
+}
+
+# Compute the percentage employed and its Wilson CI for each level of one variable
+group_employment <- function(data, variable) {
+  variable_names <- c(gcs = "GCS category", sex = "Sex", age_group = "Age group", fim_group = "Discharge FIM")
+  grouped <- data %>%
+    filter(!is.na(.data[[variable]])) %>%
+    group_by(group = .data[[variable]]) %>%
+    summarise(employed = sum(employed_fu == 1), recorded = n(), .groups = "drop")
+  intervals <- t(mapply(wilson_ci, grouped$employed, grouped$recorded))
+  grouped %>%
+    mutate(
+      group = as.character(group),
+      variable = variable_names[[variable]],
+      percent = employed / recorded,
+      lower = intervals[, 1],
+      upper = intervals[, 2]
+    )
+}
+
+# Format one group's percentage and 95% CI from a table with group, percent, lower and upper
+fmt_group <- function(table, group_name) {
+  row <- table[table$group == group_name, ]
+  fmt_pct_ci(row$percent, row$lower, row$upper)
+}
+
+# Compute the mean DRS score and its t-based 95% CI for each group of a grouped data frame
+summarise_drs_ci <- function(grouped_data) {
+  grouped_data %>%
+    summarise(mean_drs = mean(drs), sd_drs = sd(drs), n_scores = n(), .groups = "drop") %>%
+    mutate(
+      margin = qt(0.975, n_scores - 1) * sd_drs / sqrt(n_scores),
+      lower = mean_drs - margin,
+      upper = mean_drs + margin
+    )
+}
+
+# Convert a Kaplan-Meier fit into a plotting data frame that starts at 100% at time 0
+km_data <- function(fit) {
+  group_names <- sub("^[^=]+=", "", names(fit$strata))
+  curve_data <- data.frame(
+    time = fit$time,
+    surv = fit$surv,
+    group = rep(group_names, fit$strata)
+  )
+  start_rows <- data.frame(time = 0, surv = 1, group = group_names)
+  bind_rows(start_rows, curve_data) %>%
+    mutate(group = factor(group, levels = group_names))
+}
+```

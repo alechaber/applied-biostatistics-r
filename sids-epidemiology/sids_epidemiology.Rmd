@@ -1,0 +1,1052 @@
+---
+title: "SIDS Biostatistics Assignment"
+author: "Alec Haber"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    self_contained: true
+    df_print: paged
+    math_method: mathml
+---
+
+# Setup
+
+## Packages and plot settings
+
+The setup code loads the packages and sets the plot style. The helper functions run here too, and their code appears in the appendix.
+
+```{r setup, message = FALSE, warning = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 5.2, dpi = 110)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(patchwork)
+library(knitr)
+theme_set(theme_minimal(base_size = 12) +
+            theme(plot.title = element_text(face = "bold", size = 12),
+                  panel.grid.minor = element_blank()))
+col_sids  <- "#C8553D"   # SIDS / group 1
+col_other <- "#2F6B8F"   # comparison group
+```
+
+```{r helpers-run, ref.label = "helpers", include = FALSE}
+```
+
+
+## Total SIDS deaths and live births
+
+The total row of "2024_sex_SIDS.xls" gives the 2024 totals used throughout the report.
+
+```{r constants}
+sex_tab      <- read_wonder("data/2024_sex_SIDS.xls")
+TOTAL_SIDS   <- sex_tab$total$deaths     # 1,350
+TOTAL_BIRTHS <- sex_tab$total$births     # 3,628,934
+c(TOTAL_SIDS = TOTAL_SIDS, TOTAL_BIRTHS = TOTAL_BIRTHS)
+```
+
+# Question 1: Age at death
+
+## Data type
+
+```{r q1-load}
+sids_raw <- read_wonder("data/2024_Age_at_death_SIDS.xls")
+all_raw  <- read_wonder("data/2024_Age_at_death_Allcauses.xls")
+
+sids_age <- sids_raw$rows |>
+  transmute(day = as.integer(code), n = deaths)
+all_age  <- all_raw$rows |>
+  transmute(day = as.integer(code), n = deaths)
+ALL_TOTAL <- all_raw$total$deaths
+
+tibble(file = c("SIDS", "All causes"),
+       rows_observed = c(nrow(sids_age), nrow(all_age)),
+       deaths_observed = c(sum(sids_age$n), sum(all_age$n)),
+       deaths_in_total_row = c(TOTAL_SIDS, ALL_TOTAL)) |>
+  mutate(pct_observed = round(100 * deaths_observed / deaths_in_total_row, 1)) |>
+  kable()
+```
+
+The files contain grouped death counts, not individual observations. Each row gives the number of deaths on one day of age.
+
+
+
+## 1a. Frequency distribution, ECDF, frequency polygon and cumulative frequency polygon
+
+
+
+```{r q1a-table}
+classes <- c(-1, 0, 6, 27, 59, 89, 179, 364)
+labs    <- c("Day 0", "Days 1-6", "Days 7-27", "Days 28-59", "Days 60-89", "Days 90-179", "Days 180-364")
+freq_table <- function(d) {
+  d |>
+    mutate(class = cut(day, classes, labels = labs)) |>
+    group_by(class, .drop = FALSE) |>
+    summarise(deaths = sum(n), .groups = "drop") |>
+    mutate(rel_freq = round(100 * deaths / sum(deaths), 1),
+           cum_freq = cumsum(deaths), cum_rel_freq = round(100 * cum_freq / sum(deaths), 1))
+}
+kable(freq_table(sids_age),
+      caption = paste0("SIDS: observed deaths by age class (days with at least 10 deaths). ",
+                       "Percentages use observed deaths as the base."))
+```
+
+```{r q1a-daylevel}
+sids_age |>
+  arrange(day) |>
+  mutate(rel_freq_pct = round(100 * n / sum(n), 2),
+         cum_freq = cumsum(n),
+         cum_rel_freq_pct = round(100 * cum_freq / sum(n), 1)) |>
+  rename(`age (days)` = day, deaths = n) |>
+  kable(caption = "SIDS: day-level frequency distribution of the 37 observed days.")
+```
+
+```{r age-panels-fn}
+age_panels <- function(d, total, title, logy = FALSE, fill = col_sids) {
+  d <- d |>
+    arrange(day) |>
+    mutate(cum = cumsum(n), cumrel = cum / sum(n))
+  p1 <- ggplot(d, aes(day, n)) +
+    geom_col(width = 1, fill = fill) +
+    labs(title = "A. Frequency distribution", x = "Age at death (days)", y = "Deaths per day of age")
+  p2 <- ggplot(d, aes(day, cumrel)) +
+    geom_step(colour = fill, linewidth = 0.9) +
+    geom_point(colour = fill, size = 1.2) +
+    labs(title = "B. Empirical cumulative distribution (ECDF)", x = "Age at death (days)",
+         y = "Cumulative proportion of observed deaths")
+  p3 <- ggplot(d, aes(day, n)) +
+    geom_line(colour = fill) +
+    geom_point(colour = fill, size = 1.2) +
+    labs(title = "C. Frequency polygon", x = "Age at death (days)", y = "Deaths per day of age")
+  if (logy) {
+    p3 <- p3 +
+      scale_y_log10(labels = scales::label_comma()) +
+      labs(y = "Deaths per day of age (log scale)")
+  }
+  p4 <- ggplot(d, aes(day, cum)) +
+    geom_line(colour = fill) +
+    geom_point(colour = fill, size = 1.2) +
+    geom_hline(yintercept = total, linetype = "dashed", colour = "grey35") +
+    annotate("text", x = max(d$day) * 0.02, y = total, vjust = -0.6, hjust = 0, size = 3.3,
+             label = paste0("All ", format(total, big.mark = ","), " deaths (incl. suppressed)")) +
+    scale_y_continuous(labels = scales::label_comma(),
+                       limits = c(0, NA),
+                       expand = expansion(mult = c(0.02, 0.12))) +
+    labs(title = "D. Cumulative frequency polygon (ogive)",
+         x = "Age at death (days)",
+         y = "Cumulative deaths")
+  title_theme <- theme(plot.title = element_text(face = "bold", size = 14))
+  (p1 + p2) / (p3 + p4) +
+    plot_annotation(title = title, theme = title_theme)
+}
+```
+
+```{r q1a-plots, fig.height=7.5}
+age_panels(sids_age, TOTAL_SIDS, "SIDS deaths, United States 2024: age at death (observed days only)")
+```
+
+The observed SIDS deaths cluster between day 28 and day 89, which holds `r round(100*sum(sids_age$n[sids_age$day >= 28 & sids_age$day <= 89])/sum(sids_age$n))`% of them. Gaps in the SIDS plots mark days with 1 to 9 deaths, not days with zero deaths. The cumulative polygon stops at 456 deaths. The polygon never reaches the 1,350 total.
+
+## 1b. Mean, median, mode, standard deviation and range
+
+The data are grouped, so each estimate treats every day of age as its own class and weights the day by its number of deaths. The symbol $x_i$ is the day and $n_i$ is the number of deaths on that day. The symbol $N$ is the total number of observed deaths. The mean is $\bar{x}=\sum n_i x_i / N$ and the variance is $s^2=\sum n_i(x_i-\bar{x})^2/(N-1)$. The standard deviation is the square root of the variance. The median is the middle value of the expanded counts. The mode is the day with the largest count. The range is the maximum minus the minimum observed day.
+
+```{r q1b}
+desc <- function(d) {
+  x <- rep(d$day, d$n)
+  moments <- wmoments(d$day, d$n)
+  tibble(N_observed = moments$N, mean = moments$mean, median = median(x),
+         mode = paste(d$day[d$n == max(d$n)], collapse = " and "),
+         SD = moments$sd, min = min(x), max = max(x), range = max(x) - min(x),
+         skewness = moments$skew, excess_kurtosis = moments$exkurt)
+}
+desc_tab <- bind_rows(SIDS = desc(sids_age), `All causes` = desc(all_age), .id = "dataset")
+desc_tab |>
+  mutate(across(where(is.numeric), ~ round(.x, 2))) |>
+  kable(caption = "Descriptive statistics for observed days (days of age).")
+```
+
+The 894 hidden SIDS deaths bias these values. Bounds on the full mean assume the hidden deaths sit on unobserved days with at most 9 deaths per day.
+
+```{r q1b-bounds}
+b_sids <- mean_bounds(sids_age$day, sids_age$n, TOTAL_SIDS)
+b_all  <- mean_bounds(all_age$day,  all_age$n,  ALL_TOTAL)
+tibble(dataset = c("SIDS", "All causes"),
+       observed_mean = c(desc_tab$mean[1], desc_tab$mean[2]),
+       hidden_deaths = c(b_sids["hidden_deaths"], b_all["hidden_deaths"]),
+       mean_lower_bound = c(b_sids["lower"], b_all["lower"]),
+       mean_upper_bound = c(b_sids["upper"], b_all["upper"])) |>
+  mutate(across(where(is.numeric), ~ round(.x, 1))) |>
+  kable(caption = "Worst-case bounds on the mean age at death (days) after allowing for suppressed deaths.")
+```
+
+The observed SIDS values are a mean of `r round(desc_tab$mean[1],1)` days, a median of `r desc_tab$median[1]` days, modes of `r desc_tab$mode[1]` days, an SD of `r round(desc_tab$SD[1],1)` days and a range of `r desc_tab$range[1]` days. The full SIDS mean lies between `r round(b_sids["lower"],1)` and `r round(b_sids["upper"],1)` days. So the observed mean understates the full SIDS mean. The all-cause mean lies between `r round(b_all["lower"],1)` and `r round(b_all["upper"],1)` days. CDC hides days with 1 to 9 deaths. The observed SIDS values describe only the `r sum(sids_age$n)` deaths on visible days, and the bounds show the range for all `r format(TOTAL_SIDS, big.mark = ",")` deaths.
+
+## 1c. Is age at death approximately normal?
+
+```{r q1c-qq, fig.height=4.6}
+qq_panel <- function(d, title, colour) {
+  x <- data.frame(v = rep(d$day, d$n))
+  ggplot(x, aes(sample = v)) +
+    stat_qq(colour = colour, alpha = 0.5, size = 1.2) +
+    stat_qq_line(colour = "black", linetype = "dashed") +
+    labs(title = title, x = "Theoretical normal quantiles", y = "Observed age at death (days)")
+}
+qq_panel(sids_age, "Normal Q-Q plot: SIDS (observed days)", col_sids)
+```
+
+```{r q1c-tests}
+set.seed(2024)
+sw_sids <- shapiro.test(rep(sids_age$day, sids_age$n))
+sw_all  <- shapiro.test(sample(rep(all_age$day, all_age$n), 5000))   # Shapiro-Wilk allows n <= 5000
+tibble(dataset = c("SIDS (n = 456 observed deaths)", "All causes (random sample of 5,000 deaths)"),
+       W = c(sw_sids$statistic, sw_all$statistic), p_value = c(sw_sids$p.value, sw_all$p.value)) |>
+  mutate(W = round(W, 3), p_value = fmt_p(p_value)) |>
+  kable(caption = "Shapiro-Wilk tests.")
+```
+
+No, age at death is not approximately normal. The Q-Q curve bends away from the line, the skewness is `r round(desc_tab$skewness[1],2)` and the Shapiro-Wilk test gives p `r fmt_p(sw_sids$p.value)`. One theoretical reason why a normal distribution might be inappropriate is that age at death has hard limits at 0 and 364 days. A normal curve is symmetric and assigns some probability to every value. So the curve would assign probability to negative ages and to ages past one year. Most likely the 894 hidden deaths make the full distribution more spread out than the observed days suggest.
+
+
+
+## 1d. SIDS compared with all-cause infant deaths
+
+### 1d(a) Comparable plots for all-cause deaths
+
+```{r q1d-plots, fig.height=7.5}
+age_panels(all_age, ALL_TOTAL,
+           "All-cause infant deaths, United States 2024: age at death (observed days)",
+           logy = TRUE, fill = col_other)
+kable(freq_table(all_age),
+      caption = "All causes: observed deaths by age class. Percentages use observed deaths as the base.")
+```
+
+All-cause deaths peak on day 0 with 7,786 deaths and then fall steeply. SIDS deaths instead cluster between day 28 and day 89.
+
+### 1d(b) Normality of the all-cause distribution
+
+```{r q1d-qq, fig.height=4.6}
+qq_panel(all_age, "Normal Q-Q plot: all-cause infant deaths (observed days)", col_other)
+```
+
+No, all-cause age at death is not approximately normal. The Q-Q plot departs sharply from the line, the skewness is `r round(desc_tab$skewness[2],2)` and the excess kurtosis is `r round(desc_tab$excess_kurtosis[2],2)`. Excess kurtosis measures tail weight, and a normal distribution scores 0. The Shapiro-Wilk test accepts at most 5,000 values. The test uses a random sample of 5,000 deaths instead. The test gives W = `r round(sw_all$statistic,3)` (p `r fmt_p(sw_all$p.value)`). A spike of day-0 deaths followed by a long tail produces the right skew.
+
+### 1d(c) Comparing the mean ages
+
+```{r q1d-means}
+m_sids <- desc_tab$mean[1]
+m_all <- desc_tab$mean[2]
+# Non-SIDS mean bounds: (sum of all-cause ages - sum of SIDS ages) / (non-SIDS deaths),
+# using interval arithmetic
+sum_all  <- b_all[c("lower","upper")]  * ALL_TOTAL
+sum_sids <- b_sids[c("lower","upper")] * TOTAL_SIDS
+n_non_sids    <- ALL_TOTAL - TOTAL_SIDS
+non_lo <- (sum_all["lower"] - sum_sids["upper"]) / n_non_sids
+non_hi <- (sum_all["upper"] - sum_sids["lower"]) / n_non_sids
+bounds_tab <- tibble(
+  group = c("SIDS", "All causes", "Non-SIDS (all causes minus SIDS)"),
+  observed_mean = c(m_sids, m_all, NA),
+  lower_bound = c(b_sids["lower"], b_all["lower"], non_lo),
+  upper_bound = c(b_sids["upper"], b_all["upper"], non_hi))
+bounds_tab |>
+  mutate(across(where(is.numeric), ~ round(.x, 1))) |>
+  kable(caption = "Mean age at death (days): observed values and bounds that allow for suppressed deaths.")
+diff_lo <- b_sids["lower"] - non_hi
+diff_hi <- b_sids["upper"] - non_lo
+```
+
+SIDS deaths occur at a later mean age than all-cause deaths. The observed means are `r round(m_sids,1)` days for SIDS and `r round(m_all,1)` days for all causes. Hidden deaths bias both means. Bounds on each mean show the direction. The lowest possible SIDS mean (`r round(b_sids["lower"],1)` days) exceeds the highest possible all-cause mean (`r round(b_all["upper"],1)` days). The same SIDS value exceeds the highest possible non-SIDS mean (`r round(non_hi,1)` days). The SIDS minus non-SIDS difference lies between `r round(diff_lo,1)` and `r round(diff_hi,1)` days.
+
+### 1d(d) SIDS vs non-SIDS deaths: a formal test
+
+The available data permit a comparison only on the 37 days with observed SIDS counts (day 21 to day 135). CDC hides the SIDS count on every other day. The subtraction of SIDS deaths from all-cause deaths works only on those 37 days. Non-SIDS deaths equal all-cause deaths minus SIDS deaths. The two groups do not overlap. A test of SIDS against all-cause deaths would treat overlapping groups as independent. The null hypothesis says the mean ages of SIDS and non-SIDS deaths on those days are equal. The alternative says they differ. A Welch two-sample t-test fits because the groups are disjoint and the variances may differ. The group sizes (456 and 1,434) make each mean approximately normal.
+
+
+
+
+
+```{r q1d-test}
+shared_days <- inner_join(all_age, sids_age, by = "day", suffix = c("_all", "_sids")) |>
+  mutate(n_non = n_all - n_sids)
+stopifnot(all(shared_days$n_non >= 0))
+welch  <- welch_grouped(shared_days$day, shared_days$n_sids, shared_days$day, shared_days$n_non)
+tibble(group = c("SIDS", "Non-SIDS"),
+       deaths = c(welch$n1, welch$n2),
+       mean_age = c(welch$mean1, welch$mean2),
+       SD = c(welch$sd1, welch$sd2)) |>
+  mutate(across(where(is.numeric), ~ round(.x, 2))) |>
+  kable(caption = "Deaths on the 37 days with observed SIDS counts.")
+tibble(`mean difference (SIDS - non-SIDS), days` = welch$diff, `95% CI lower` = welch$lo, `95% CI upper` = welch$hi,
+       `Welch t` = welch$t, df = welch$df, `p-value` = fmt_p(welch$p)) |>
+  mutate(across(where(is.numeric), ~ round(.x, 3))) |>
+  kable()
+```
+
+SIDS deaths occurred `r round(welch$diff,1)` days later than non-SIDS deaths on average (95% CI `r round(welch$lo,1)` to `r round(welch$hi,1)` days, p `r fmt_p(welch$p)`). The data reject the null hypothesis. So SIDS deaths occur later in infancy than other infant deaths, even within the same age window. The `r round(welch$diff,1)`-day difference describes only deaths between day 21 and day 135.
+
+### 1d(e) Share of infant deaths attributed to SIDS
+
+```{r q1d-share}
+round(100 * TOTAL_SIDS / ALL_TOTAL, 2)
+```
+
+SIDS accounted for `r round(100*TOTAL_SIDS/ALL_TOTAL,2)`% of all infant deaths in 2024 (1,350 of 20,048).
+
+# Question 2: Birthweight of SIDS cases and a comparison group
+
+## Comparison group
+
+The comparison group is all 2024 U.S. live births that did not die of SIDS. The comparison counts come from the Births column of "2024_birth_weight_SIDS.xls", minus the SIDS deaths in each 100 g class. The source is the CDC WONDER Linked Birth / Infant Death Records, 2017-2024 Expanded, from the National Center for Health Statistics. Class midpoints replace individual weights.
+
+```{r q2-load}
+bw_raw <- read_wonder("data/2024_birth_weight_SIDS.xls")
+bw_classes <- bw_raw$rows |>
+  transmute(lower = as.numeric(code) * 100, upper = lower + 100, mid = lower + 50,
+            sids = deaths, births = births, other = births - deaths)
+tibble(`classes observed` = nrow(bw_classes),
+       `SIDS deaths observed` = sum(bw_classes$sids), `SIDS deaths in total row` = TOTAL_SIDS,
+       `births observed` = sum(bw_classes$births), `births in total row` = TOTAL_BIRTHS,
+       `hidden SIDS deaths` = TOTAL_SIDS - sum(bw_classes$sids), `hidden births` = TOTAL_BIRTHS - sum(bw_classes$births)) |>
+  mutate(across(everything(), ~ format(.x, big.mark = ","))) |>
+  kable()
+```
+
+CDC hides classes with fewer than 10 SIDS deaths. Both groups use only the `r nrow(bw_classes)` classes with at least 10 SIDS deaths, which span 900 to 4,199 g.
+
+## 2a. Three plots comparing birthweight in SIDS cases and the comparison group
+
+```{r q2a-data}
+bw_by_group <- bind_rows(
+  bw_classes |>
+  transmute(group = "SIDS", lower, upper, mid, n = sids),
+  bw_classes |>
+  transmute(group = "Other births", lower, upper, mid, n = other)) |>
+  group_by(group) |>
+  mutate(prop = n / sum(n), cum = cumsum(prop)) |>
+  ungroup()
+cols <- c("SIDS" = col_sids, "Other births" = col_other)
+share_tab <- bw_by_group |>
+  group_by(group) |>
+  summarise(lt2500 = 100 * sum(prop[upper <= 2500]),
+            ge3500 = 100 * sum(prop[lower >= 3500]),
+            .groups = "drop")
+share_at <- function(col, grp) round(share_tab[[col]][share_tab$group == grp], 1)
+gap <- bw_by_group |>
+  select(group, upper, cum) |>
+  pivot_wider(names_from = group, values_from = cum) |>
+  mutate(d = SIDS - `Other births`)
+top <- gap[which.max(gap$d), ]
+```
+
+```{r q2a-plot1, fig.height=4.6}
+ggplot(bw_by_group, aes(mid, prop, fill = group)) +
+  geom_col(position = "identity", alpha = 0.55, width = 95) +
+  scale_fill_manual(values = cols, name = NULL) +
+  scale_y_continuous(labels = scales::label_percent()) +
+  labs(title = "Plot 1. Relative frequency histogram of birthweight",
+       x = "Birthweight (g, 100 g classes)", y = "Percent of infants in group")
+```
+
+Plot 1 shows the percent of infants in each 100 g class for each group. SIDS cases weigh less than the comparison group. Within the observed classes, `r share_at("lt2500","SIDS")`% of SIDS cases weighed under 2,500 g, against `r share_at("lt2500","Other births")`% of other infants. Within the observed classes, `r share_at("ge3500","SIDS")`% of SIDS cases weighed 3,500 g or more, against `r share_at("ge3500","Other births")`% of other infants.
+
+```{r q2a-plot2, fig.height=4.6}
+ggplot(bw_by_group, aes(upper, cum, colour = group)) +
+  geom_step(linewidth = 1) +
+  scale_colour_manual(values = cols, name = NULL) +
+  scale_y_continuous(labels = scales::label_percent()) +
+  labs(title = "Plot 2. Empirical cumulative distribution of birthweight",
+       x = "Birthweight (g)", y = "Cumulative percent of infants")
+```
+
+Plot 2 shows the cumulative share of infants at or below each weight. The SIDS curve lies above the comparison curve in `r sum(gap$d > 0)` of `r nrow(gap)` classes. So SIDS cases tend to be lighter. The largest gap is `r round(100*top$d,1)` percentage points at `r top$upper` g.
+
+```{r q2a-plot3, fig.height=4.6}
+box_probs <- c(.05, .25, .5, .75, .95)
+box_stats <- bw_by_group |>
+  group_by(group) |>
+  summarise(p05 = gquantile(lower, 100, n, box_probs[1]),
+            p25 = gquantile(lower, 100, n, box_probs[2]),
+            p50 = gquantile(lower, 100, n, box_probs[3]),
+            p75 = gquantile(lower, 100, n, box_probs[4]),
+            p95 = gquantile(lower, 100, n, box_probs[5]),
+            .groups = "drop")
+ggplot(box_stats, aes(group, fill = group)) +
+  geom_boxplot(aes(ymin = p05, lower = p25, middle = p50, upper = p75, ymax = p95),
+               stat = "identity", alpha = 0.7, width = 0.5) +
+  scale_fill_manual(values = cols, guide = "none") +
+  labs(title = "Plot 3. Box plot from grouped data (whiskers: 5th and 95th percentiles)",
+       x = NULL,
+       y = "Birthweight (g)") +
+  coord_flip()
+bx_table <- box_stats |>
+  select(-group) |>
+  round(0) |>
+  mutate(group = box_stats$group, .before = 1)
+kable(bx_table,
+      caption = "Percentiles of birthweight (g), interpolated within 100 g classes.")
+```
+
+Plot 3 shows the center and spread of each group. The SIDS median is `r round(box_stats$p50[box_stats$group=="Other births"] - box_stats$p50[box_stats$group=="SIDS"])` g lower than the comparison median. The SIDS interquartile range is `r round(box_stats$p75[box_stats$group=="SIDS"] - box_stats$p25[box_stats$group=="SIDS"])` g, against `r round(box_stats$p75[box_stats$group=="Other births"] - box_stats$p25[box_stats$group=="Other births"])` g for other infants.
+
+## 2b. Normality of birthweight in each group
+
+```{r q2b}
+qq_grouped <- function(class_counts) {
+  class_counts <- class_counts |>
+    mutate(p = (cumsum(n) - n / 2) / sum(n), theo = qnorm(p))
+  q <- gquantile(class_counts$lower, 100, class_counts$n, c(.25, .75))
+  z_quartiles <- qnorm(c(.25, .75))
+  slope <- diff(q) / diff(z_quartiles)
+  int <- q[1] - slope * z_quartiles[1]
+  ggplot(class_counts, aes(theo, mid)) +
+    geom_point(colour = unique(cols[class_counts$group]), size = 1.8) +
+    geom_abline(slope = slope, intercept = int, linetype = "dashed") +
+    labs(title = paste("Normal Q-Q plot:", unique(class_counts$group)),
+         x = "Theoretical normal quantiles",
+         y = "Birthweight class midpoint (g)")
+}
+qq_grouped(bw_by_group[bw_by_group$group == "SIDS", ]) + qq_grouped(bw_by_group[bw_by_group$group == "Other births", ])
+group_moments <- bind_rows(SIDS = as_tibble(wmoments(bw_classes$mid, bw_classes$sids)),
+                 `Other births` = as_tibble(wmoments(bw_classes$mid, bw_classes$other)),
+                 .id = "group")
+group_moments |>
+  mutate(across(c(mean, sd, skew, exkurt), ~ round(.x, 2))) |>
+  kable(caption = "Weighted moments of birthweight (g). N is the number of infants in the observed classes.")
+```
+
+Yes, birthweight is approximately normal in both groups. A formal normality test would reject even trivial departures with `r sprintf("%.1f", TOTAL_BIRTHS / 1e6)` million births. The assessment relies on the Q-Q plots and the shape statistics instead. Both Q-Q plots follow the line through the middle and bend below the line in the lower tail. The skewness is `r round(group_moments$skew[1],2)` for SIDS and `r round(group_moments$skew[2],2)` for other infants. The excess kurtosis is `r round(group_moments$exkurt[1],2)` and `r round(group_moments$exkurt[2],2)`. The hidden classes remove both extreme tails. The plots cannot assess the tails.
+
+## 2c. Comparing mean birthweight between SIDS cases and the comparison group
+
+The null hypothesis says mean birthweight is equal in SIDS cases and other births. The alternative says the means differ. A Welch two-sample t-test on the grouped data fits because the groups are independent, birthweight is approximately normal in both groups and the SDs differ (`r round(group_moments$sd[1])` g against `r round(group_moments$sd[2])` g). The grouped method weights each class midpoint by the number of infants in that class. The mean and SD of each group come from the midpoints and the class counts.
+
+
+
+
+
+```{r q2c}
+welch_bw <- welch_grouped(bw_classes$mid, bw_classes$sids, bw_classes$mid, bw_classes$other)
+tibble(group = c("SIDS", "Other births"),
+       N = c(welch_bw$n1, welch_bw$n2),
+       mean_g = c(welch_bw$mean1, welch_bw$mean2),
+       SD_g = c(welch_bw$sd1, welch_bw$sd2)) |>
+  mutate(across(where(is.numeric), ~ round(.x, 1))) |>
+  kable()
+tibble(`difference in means (SIDS - other), g` = welch_bw$diff, `95% CI lower` = welch_bw$lo, `95% CI upper` = welch_bw$hi) |>
+  mutate(across(where(is.numeric), ~ round(.x, 2))) |>
+  kable()
+```
+
+The effect estimate is the difference in mean birthweight (SIDS minus other births). SIDS cases weighed `r round(abs(welch_bw$diff))` g less on average (`r round(welch_bw$mean1)` g against `r round(welch_bw$mean2)` g; 95% CI `r round(welch_bw$lo)` to `r round(welch_bw$hi)` g; p `r fmt_p(welch_bw$p)`). The data reject the null hypothesis. The `r nrow(bw_classes)` observed classes leave out infants under `r format(min(bw_classes$lower), big.mark = ",")` g and over `r format(max(bw_classes$upper) - 1, big.mark = ",")` g. The `r round(abs(welch_bw$diff))` g difference describes only that range. Lower birthweight is associated with SIDS. These data cannot show that low birthweight causes SIDS.
+
+# Question 3: Paired twin birthweights (parametric test)
+
+```{r twins-load}
+twins_raw <- read.csv("data/twins.csv", check.names = FALSE)
+dz <- twins_raw |>
+  select(sids = `Dizygous SIDS`, non = `Dizygous non-SIDS`) |>
+  na.omit() |>
+  mutate(d = sids - non)
+mz <- twins_raw |>
+  select(sids = `Monozygous SIDS`, non = `Monozygous non-SIDS`) |>
+  na.omit() |>
+  mutate(d = sids - non)
+c(dizygotic_pairs = nrow(dz), monozygotic_pairs = nrow(mz))
+```
+
+```{r twins-fn}
+paired_summary <- function(pair_data, label) {
+  paired_test  <- t.test(pair_data$sids, pair_data$non, paired = TRUE, alternative = "less")      # one-sided test
+  paired_test_ci <- t.test(pair_data$sids, pair_data$non, paired = TRUE)                             # two-sided 95% CI
+  shapiro  <- shapiro.test(pair_data$d)
+  tibble(twins = label, pairs = nrow(pair_data), mean_SIDS = mean(pair_data$sids), mean_nonSIDS = mean(pair_data$non),
+         mean_diff = mean(pair_data$d), sd_diff = sd(pair_data$d), t = unname(paired_test$statistic), df = unname(paired_test$parameter),
+         p_one_sided = paired_test$p.value, ci95_lo = paired_test_ci$conf.int[1], ci95_hi = paired_test_ci$conf.int[2],
+         upper95_one_sided = paired_test$conf.int[2], shapiro_p = shapiro$p.value)
+}
+```
+
+## 3a. Dizygotic pairs
+
+```{r twins-dz}
+res_dz <- paired_summary(dz, "Dizygotic")
+res_dz |>
+  mutate(across(where(is.numeric) & !c(p_one_sided, shapiro_p), ~ round(.x, 1)),
+         p_one_sided = fmt_p(p_one_sided),
+         shapiro_p = fmt_p(shapiro_p)) |>
+  t() |>
+  kable(caption = paste0("Paired t-test, dizygotic pairs. Differences are SIDS minus non-SIDS (g). ",
+                         "The 95% CI is two-sided; upper95_one_sided is the one-sided ",
+                         "95% upper confidence limit."))
+```
+
+No, the test does not show that the dizygotic SIDS twin tended to have a lower birthweight than the co-twin. The SIDS twin weighed `r abs(round(res_dz$mean_diff))` g less on average (95% CI `r round(res_dz$ci95_lo)` to `r round(res_dz$ci95_hi)` g; one-sided p `r fmt_p(res_dz$p_one_sided)`). A paired t-test fits because each SIDS infant has a matched co-twin. The null hypothesis says the mean within-pair difference (SIDS minus co-twin) is 0. The alternative says the difference is below 0, as Question 3 stated that earlier studies suggest. The test is one-sided because the question asks whether the SIDS twin tended to be lighter. The test needs approximately normal differences, and the Shapiro-Wilk test (p `r fmt_p(res_dz$shapiro_p)`) shows no strong departure.
+
+## 3b. Monozygotic pairs
+
+```{r twins-mz}
+res_mz <- paired_summary(mz, "Monozygotic")
+res_mz |>
+  mutate(across(where(is.numeric) & !c(p_one_sided, shapiro_p), ~ round(.x, 1)),
+         p_one_sided = fmt_p(p_one_sided),
+         shapiro_p = fmt_p(shapiro_p)) |>
+  t() |>
+  kable(caption = "Paired t-test, monozygotic pairs.")
+```
+
+No, the test also does not show that the monozygotic SIDS twin tended to have a lower birthweight than the co-twin. The SIDS twin weighed `r abs(round(res_mz$mean_diff))` g less on average (95% CI `r round(res_mz$ci95_lo)` to `r round(res_mz$ci95_hi)` g; one-sided p `r fmt_p(res_mz$p_one_sided)`). The null hypothesis says the mean within-pair difference (SIDS minus co-twin) is 0. The alternative says the difference is below 0. The one-sided paired t-test fits for the same reasons as in part (a). The Shapiro-Wilk test (p `r fmt_p(res_mz$shapiro_p)`) shows no strong departure from normality, but the Q-Q plot below shows two large negative differences (-907 g and -822 g). So the normality assumption is less certain for the monozygotic pairs.
+
+```{r twins-plot, fig.height=5.2}
+long <- bind_rows(Dizygotic = dz, Monozygotic = mz, .id = "type") |>
+  group_by(type) |>
+  mutate(pair = row_number()) |>
+  ungroup() |>
+  pivot_longer(c(sids, non), names_to = "twin", values_to = "bw") |>
+  mutate(twin = factor(twin, c("non", "sids"), c("Co-twin (non-SIDS)", "SIDS twin")))
+twin_colours <- c("Co-twin (non-SIDS)" = col_other, "SIDS twin" = col_sids)
+p_a <- ggplot(long, aes(twin, bw, group = pair)) +
+  geom_line(colour = "grey60") +
+  geom_point(aes(colour = twin), size = 2) +
+  scale_colour_manual(values = twin_colours, guide = "none") +
+  facet_wrap(~type) +
+  labs(title = "A. Birthweight within each twin pair",
+       x = NULL,
+       y = "Birthweight (g)")
+all_pairs <- bind_rows(Dizygotic = dz, Monozygotic = mz, .id = "type")
+p_b <- ggplot(all_pairs, aes(sample = d)) +
+  stat_qq(colour = col_sids) +
+  stat_qq_line(linetype = "dashed") +
+  facet_wrap(~type) +
+  labs(title = "B. Normal Q-Q plot of within-pair differences",
+       x = "Theoretical normal quantiles",
+       y = "SIDS minus co-twin (g)")
+p_a / p_b
+```
+
+
+
+## 3c. Comparison and limitations
+
+```{r twins-compare}
+bind_rows(res_dz, res_mz) |>
+  select(twins, pairs, mean_diff, ci95_lo, ci95_hi, t, p_one_sided) |>
+  mutate(across(c(mean_diff, ci95_lo, ci95_hi), ~ round(.x, 0)),
+         t = round(t, 2),
+         p_one_sided = fmt_p(p_one_sided)) |>
+  kable()
+```
+
+The two twin types give similar results. The dizygotic difference is `r round(res_dz$mean_diff)` g (p `r fmt_p(res_dz$p_one_sided)`) and the monozygotic difference is `r round(res_mz$mean_diff)` g (p `r fmt_p(res_mz$p_one_sided)`). Neither is significant, and the intervals overlap almost completely. So the data give no evidence of a difference by zygosity. Both differences are much smaller than the 254 g gap between SIDS cases and other infants in Question 2.
+
+The main limits are sample size, design and selection. The dizygotic test uses only `r nrow(dz)` pairs and the monozygotic test uses only `r nrow(mz)` pairs. Both paired t-tests have little power. The 95% CIs run from `r round(res_dz$ci95_lo)` to `r round(res_dz$ci95_hi)` g and from `r round(res_mz$ci95_lo)` to `r round(res_mz$ci95_hi)` g. Both intervals include a large weight loss as well as no difference. So a non-significant result does not show that no effect exists. The paired design controls for mother and gestational age, and for genes in monozygotic pairs, but the design does not randomize birthweight. A smaller twin could reflect a growth problem that also raises SIDS risk. The pairs also come from one study of discordant twins. Twin results may not apply to non-twin infants.
+
+No, the findings do not establish a causal effect of birthweight. The point estimates favor a lighter SIDS twin, but the evidence is not significant and the design is observational.
+
+# Question 4: Probability that a sample brackets the population median
+
+## 4a. Two infants
+
+The population median $M$ splits the distribution in half. So each infant falls below $M$ with probability 1/2 and above $M$ with probability 1/2. The two birthweights are independent. The probability that both fall on one side equals the product of the two probabilities.
+
+- (i)&nbsp;Both below $M$: $(1/2)^2 = 1/4 = 0.25$.
+- (ii)&nbsp;Both above $M$: $(1/2)^2 = 1/4 = 0.25$.
+- (iii)&nbsp;Opposite sides: $1 - 1/4 - 1/4 = 1/2 = 0.50$ (equivalently, $2 \times (1/2)(1/2)$ for the two orderings).
+
+In case (iii), one birthweight lies below $M$ and the other lies above $M$. So the smaller birthweight is the one below $M$ and the larger is the one above $M$. The interval from the smaller to the larger birthweight therefore contains $M$.
+
+## 4b. Four infants and general $n$
+
+```{r q4}
+bracket_probs <- tibble(n = 2:12) |>
+  mutate(all_below = 0.5^n, all_above = 0.5^n, bracket = 1 - 2 * 0.5^n)
+bracket_probs |>
+  mutate(across(-n, ~ round(.x, 5))) |>
+  kable(caption = "Probability that min and max of a sample of size n bracket the population median.")
+```
+
+Each infant still falls below $M$ with probability 1/2, and the four birthweights are independent, as in part (a).
+
+- (i)&nbsp;All four below $M$: $(1/2)^4 = 1/16 = 0.0625$.
+- (ii)&nbsp;All four above $M$: $(1/2)^4 = 1/16 = 0.0625$.
+- (iii)&nbsp;At least one on each side (the minimum is below $M$ and the maximum is above $M$): $1 - 1/16 - 1/16 = 7/8 = 0.875$.
+
+For a sample of size $n$, the interval from the minimum to the maximum misses $M$ only when all observations fall on one side. So the probability that the interval brackets $M$ is
+
+$$P(\text{min} < M < \text{max}) = 1 - 2\left(\tfrac12\right)^n = 1 - \left(\tfrac12\right)^{n-1}.$$
+
+The probability rises toward 1 as $n$ grows, and each added infant halves the chance of a miss.
+
+## 4c. Smallest n with probability above 0.95
+
+Part (b) gives the probability that the sample minimum and maximum bracket the population median: $1 - (1/2)^{n-1}$ for a sample of size $n$. The inequality $1 - 2^{1-n} > 0.95$ gives $n - 1 > \log_2 20 = 4.32$. So $n \ge 6$.
+
+```{r q4c}
+n_min <- min(which(1 - 0.5^((1:30) - 1) > 0.95))
+tibble(n = c(n_min - 1, n_min), P_bracket = 1 - 0.5^(c(n_min - 1, n_min) - 1)) |>
+  kable(digits = 5)
+```
+
+The smallest sample size is `r n_min`. Five infants give a probability of 0.9375 and `r n_min` infants give `r round(1 - 0.5^(n_min-1), 5)`. The birthweight range of `r n_min` SIDS infants contains the population median with probability above 0.95.
+
+# Question 5: Associations between SIDS and infant, parental and delivery characteristics
+
+## Comparison population and method
+
+The comparison population and method below apply to each characteristic in Question 5. The comparison population for every characteristic is all 2024 U.S. live births in the same category that did not die of SIDS. Every table gives births. Non-SIDS counts equal births minus SIDS deaths, and an odds ratio (OR) exists for every characteristic. The OR divides the odds of SIDS in one category by the odds in the reference category. Each table below names its reference category.
+
+The 95% CI uses the standard error of the log odds ratio. The null hypothesis says the OR equals 1, which means no association between the characteristic and SIDS. The alternative says the OR differs from 1. The test is a chi-square test on the 2 by 2 table. The chi-square approximation holds because every expected count exceeds 5 (smallest 8.3). The analysis excludes unknown, not stated and not reported categories and categories that CDC suppressed.
+
+```{r q5-fn}
+or_analysis <- function(tab, groups, ref, contrasts = NULL) {
+  group_counts <- bind_rows(lapply(names(groups), function(nm) {
+    r <- tab[tab$code %in% groups[[nm]], ]
+    stopifnot(nrow(r) == length(groups[[nm]]))
+    tibble(group = nm, deaths = sum(r$deaths), births = sum(r$births))
+  })) |> mutate(non = births - deaths, rate = 1000 * deaths / births)
+  if (is.null(contrasts)) contrasts <- lapply(setdiff(group_counts$group, ref), function(x) c(x, ref))
+  res <- bind_rows(lapply(contrasts, function(cc) {
+    a <- group_counts[group_counts$group == cc[1], ]
+    r <- group_counts[group_counts$group == cc[2], ]
+    table_2x2 <- matrix(c(a$deaths, a$non, r$deaths, r$non), 2, byrow = TRUE)
+    or <- (table_2x2[1, 1] * table_2x2[2, 2]) / (table_2x2[1, 2] * table_2x2[2, 1])
+    se <- sqrt(sum(1 / table_2x2))
+    chisq_test <- chisq.test(table_2x2, correct = FALSE)
+    tibble(contrast = paste(cc[1], "vs", cc[2]),
+           deaths = a$deaths,
+           births = a$births,
+           rate_per_1000 = a$rate,
+           OR = or,
+           lo = exp(log(or) - 1.96 * se),
+           hi = exp(log(or) + 1.96 * se),
+           chisq = unname(chisq_test$statistic),
+           p = chisq_test$p.value)
+  }))
+  list(groups = group_counts, res = res, ref = ref)
+}
+read_rows <- function(f) read_wonder(f)$rows
+```
+
+```{r q5-defs}
+analyses <- list()   # collect analyses
+analyses[["Infant sex"]] <- or_analysis(read_rows("data/2024_sex_SIDS.xls"),
+   list(Female = "F", Male = "M"), ref = "Female")
+
+analyses[["Gestational age (weeks, from LMP)"]] <- or_analysis(read_rows("data/Gestational_Age_SIDS.xls"),
+   list(`<37 weeks (observed weeks 26-36)` = c("26","28","30","31","32","33","34","35","36"),
+        `37-38 weeks` = c("37","38"), `39-40 weeks` = c("39","40"), `41-44 weeks` = c("41","42","43","44")),
+   ref = "39-40 weeks")
+
+analyses[["5-minute Apgar score"]] <- or_analysis(read_rows("data/APGAR_SIDS.xls"),
+   list(`5-7` = c("5","6","7"), `8` = "8", `9-10` = c("9","10")), ref = "9-10")
+
+analyses[["Breastfed at discharge"]] <- or_analysis(read_rows("data/Breast_feed_SIDS.xls"),
+   list(`Breastfed` = "1", `Not breastfed` = "2"), ref = "Breastfed")
+
+analyses[["Maternal age (years)"]] <- or_analysis(read_rows("data/Mother_Age_SIDS.xls"),
+   list(`<20` = c("15","16","17","18","19"),
+        `20-24` = "20-24",
+        `25-29` = "25-29",
+        `30-34` = "30-34",
+        `35-39` = "35-39",
+        `40-44` = "40-44"),
+   ref = "30-34")
+
+analyses[["Paternal age (years)"]] <- or_analysis(read_rows("data/Father_Age_SIDS.xls"),
+   list(`15-19` = "15-19",
+        `20-24` = "20-24",
+        `25-29` = "25-29",
+        `30-34` = "30-34",
+        `35-39` = "35-39",
+        `40-44` = "40-44",
+        `45-49` = "45-49"),
+   ref = "30-34")
+
+edu_groups <- list(`8th grade or less` = "1", `9th-12th, no diploma` = "2", `HS graduate/GED` = "3",
+                   `Some college` = "4", `Associate degree` = "5")
+analyses[["Maternal education"]] <- or_analysis(read_rows("data/Mother_Education.xls"),
+   c(edu_groups, list(`Bachelor's or higher` = c("6","7"))), ref = "Bachelor's or higher")
+analyses[["Paternal education"]] <- or_analysis(read_rows("data/Father_Education_SIDS.xls"),
+   c(edu_groups, list(`Bachelor's or higher` = c("6","7"))), ref = "Bachelor's or higher")
+
+analyses[["Paternity acknowledgment"]] <- or_analysis(read_rows("data/Paternity_Acknowldgement.xls"),
+   list(`Acknowledged (unmarried mother)` = "1",
+        `Not acknowledged (unmarried mother)` = "2",
+        `Not applicable (married mother)` = "3"),
+   ref = "Not applicable (married mother)",
+   contrasts = list(c("Acknowledged (unmarried mother)", "Not applicable (married mother)"),
+                    c("Not acknowledged (unmarried mother)", "Not applicable (married mother)"),
+                    c("Not acknowledged (unmarried mother)", "Acknowledged (unmarried mother)")))
+
+analyses[["Source of payment for delivery"]] <- or_analysis(read_rows("data/SourceOfPayment_SIDS.xls"),
+   list(`Medicaid` = "1",
+        `Private insurance` = "2",
+        `Self-pay` = "3",
+        `TRICARE/CHAMPUS` = "5"),
+   ref = "Private insurance")
+
+```
+
+The table below lists the reference category for each characteristic.
+
+```{r q5-reference}
+ref_tab <- bind_rows(lapply(names(analyses), function(nm) {
+  item <- analyses[[nm]]
+  compared <- unique(sub(" vs .*", "", item$res$contrast))
+  tibble(Characteristic = nm,
+         `Reference category` = item$ref,
+         `Categories compared` = paste(compared, collapse = "; "))
+}))
+kable(ref_tab,
+      caption = paste0("Reference category and compared categories for each characteristic. ",
+                       "Paternity acknowledgment also compares not acknowledged with acknowledged."))
+```
+
+## Results by characteristic
+
+
+
+```{r q5-helpers}
+or_row <- function(char, a, b) {
+  r <- analyses[[char]]$res
+  x <- r[r$contrast == paste(a, "vs", b), ]
+  stopifnot(nrow(x) == 1)
+  x
+}
+orv <- function(char, a, b) sprintf("%.2f", or_row(char, a, b)$OR)
+pvalue_of <- function(char, a, b) fmt_p(or_row(char, a, b)$p)
+
+show_or_table <- function(char) {
+  analyses[[char]]$res |>
+    mutate(`OR (95% CI)` = sprintf("%.2f (%.2f to %.2f)", OR, lo, hi),
+           `p (chi-square)` = fmt_p(p),
+           rate_per_1000 = round(rate_per_1000, 2),
+           chisq = sprintf("%.1f", chisq),
+           deaths = format(deaths, big.mark = ","),
+           births = format(births, big.mark = ",")) |>
+    select(Contrast = contrast,
+           `SIDS deaths` = deaths,
+           Births = births,
+           `Rate per 1,000` = rate_per_1000,
+           `OR (95% CI)`,
+           `Chi-sq (1 df)` = chisq,
+           `p (chi-square)`) |>
+    kable(align = "lrrrrrr")
+}
+
+gest_label <- "Gestational age (weeks, from LMP)"
+preterm_label <- "<37 weeks (observed weeks 26-36)"
+mat_age_label <- "Maternal age (years)"
+pat_age_label <- "Paternal age (years)"
+mat_edu_label <- "Maternal education"
+pat_edu_label <- "Paternal education"
+paternity_label <- "Paternity acknowledgment"
+acknowledged_label <- "Acknowledged (unmarried mother)"
+not_acknowledged_label <- "Not acknowledged (unmarried mother)"
+married <- "Not applicable (married mother)"
+bachelor_label <- "Bachelor's or higher"
+payment_label <- "Source of payment for delivery"
+
+# Counts for the overall interpretation
+all_contrasts <- bind_rows(lapply(names(analyses), function(nm) analyses[[nm]]$res))
+n_contrasts <- nrow(all_contrasts)
+strict_alpha <- 0.05 / n_contrasts
+stopifnot(all(all_contrasts$p[all_contrasts$p < 0.001] < strict_alpha))
+small_or <- c(analyses[["Infant sex"]]$res$OR, analyses[["5-minute Apgar score"]]$res$OR)
+```
+
+### Infant sex
+
+```{r q5-sex}
+show_or_table("Infant sex")
+```
+
+Infant sex is associated with SIDS. Boys have `r orv("Infant sex", "Male", "Female")` times the odds of girls.
+
+### Gestational age (weeks, from LMP)
+
+```{r q5-gest}
+show_or_table("Gestational age (weeks, from LMP)")
+```
+
+Gestational age is associated with SIDS, and the odds rise as gestation shortens. Relative to 39 to 40 weeks, births before 37 weeks have an OR of `r orv(gest_label, preterm_label, "39-40 weeks")` and births at 37 to 38 weeks have an OR of `r orv(gest_label, "37-38 weeks", "39-40 weeks")`. Births at 41 to 44 weeks do not differ from the reference (OR `r orv(gest_label, "41-44 weeks", "39-40 weeks")`, p = `r pvalue_of(gest_label, "41-44 weeks", "39-40 weeks")`). The preterm group covers only the weeks CDC shows (26, 28 and 30 to 36).
+
+### 5-minute Apgar score
+
+```{r q5-apgar}
+show_or_table("5-minute Apgar score")
+```
+
+The 5-minute Apgar score is associated with SIDS. Scores of 5 to 7 have an OR of `r orv("5-minute Apgar score", "5-7", "9-10")` and a score of 8 has an OR of `r orv("5-minute Apgar score", "8", "9-10")`, both relative to scores of 9 to 10. The two lower groups have nearly equal odds. So the odds rise once below a score of 9 but do not keep rising as the score falls further.
+
+### Breastfed at discharge
+
+```{r q5-breastfeed}
+show_or_table("Breastfed at discharge")
+```
+
+Breastfeeding status at discharge is associated with SIDS. Infants not breastfed have an OR of `r orv("Breastfed at discharge", "Not breastfed", "Breastfed")` relative to breastfed infants. The measure records breastfeeding at hospital discharge only, not after. So the OR cannot show that breastfeeding itself lowers SIDS risk.
+
+### Maternal age (years)
+
+```{r q5-mat-age}
+show_or_table("Maternal age (years)")
+```
+
+Maternal age is associated with SIDS, and younger mothers have higher odds. Mothers under 20 have an OR of `r orv(mat_age_label, "<20", "30-34")` compared with mothers aged 30 to 34. Mothers aged 35 to 44 have about the same odds as mothers aged 30 to 34.
+
+### Paternal age (years)
+
+```{r q5-pat-age}
+show_or_table("Paternal age (years)")
+```
+
+Paternal age is associated with SIDS, and younger fathers have higher odds. Fathers aged 15 to 19 have an OR of `r orv(pat_age_label, "15-19", "30-34")` compared with fathers aged 30 to 34. Fathers aged 35 to 39 have lower odds (OR `r orv(pat_age_label, "35-39", "30-34")`), and fathers aged 40 to 49 have about the same odds.
+
+### Maternal education
+
+```{r q5-mat-edu}
+show_or_table("Maternal education")
+```
+
+Maternal education is associated with SIDS. The odds peak at 9th to 12th grade with no diploma and fall at each higher level. Relative to a bachelor's degree or higher, mothers with 9th to 12th grade and no diploma have an OR of `r orv(mat_edu_label, "9th-12th, no diploma", bachelor_label)`. Mothers with 8th grade or less have a smaller OR (`r orv(mat_edu_label, "8th grade or less", bachelor_label)`).
+
+### Paternal education
+
+```{r q5-pat-edu}
+show_or_table("Paternal education")
+```
+
+Paternal education is associated with SIDS. The odds peak at 9th to 12th grade with no diploma and fall at each higher level. Relative to a bachelor's degree or higher, fathers with 9th to 12th grade and no diploma have an OR of `r orv(pat_edu_label, "9th-12th, no diploma", bachelor_label)`. Fathers with 8th grade or less have a smaller OR (`r orv(pat_edu_label, "8th grade or less", bachelor_label)`).
+
+### Paternity acknowledgment
+
+```{r q5-paternity}
+show_or_table("Paternity acknowledgment")
+```
+
+Paternity acknowledgment is associated with SIDS. Relative to married mothers, unmarried mothers with an acknowledged father have an OR of `r orv(paternity_label, acknowledged_label, married)`. Unmarried mothers without acknowledgment have an OR of `r orv(paternity_label, not_acknowledged_label, married)`. Among unmarried mothers, no acknowledgment has an OR of `r orv(paternity_label, not_acknowledged_label, acknowledged_label)` relative to acknowledgment.
+
+### Source of payment for delivery
+
+```{r q5-payment}
+show_or_table("Source of payment for delivery")
+```
+
+Source of payment is associated with SIDS. Relative to private insurance, Medicaid has an OR of `r orv(payment_label, "Medicaid", "Private insurance")`, TRICARE/CHAMPUS has an OR of `r orv(payment_label, "TRICARE/CHAMPUS", "Private insurance")` and self-pay has an OR of `r orv(payment_label, "Self-pay", "Private insurance")`.
+
+## Overall interpretation
+
+Every characteristic has at least one category with significantly higher or lower odds of SIDS. The largest odds ratios belong to maternal education (`r orv(mat_edu_label, "9th-12th, no diploma", bachelor_label)` for 9th to 12th grade with no diploma), paternal education (`r orv(pat_edu_label, "9th-12th, no diploma", bachelor_label)`), paternal age 15 to 19 (`r orv(pat_age_label, "15-19", "30-34")`), no paternity acknowledgment (`r orv(paternity_label, not_acknowledged_label, married)`) and maternal age under 20 (`r orv(mat_age_label, "<20", "30-34")`). Infant sex and the 5-minute Apgar score show smaller odds ratios (`r sprintf("%.2f", min(small_or))` to `r sprintf("%.2f", max(small_or))`).
+
+Every contrast has p < 0.001 except births at 41 to 44 weeks, mothers aged 35 to 44 and fathers aged 35 to 49. The analysis runs `r n_contrasts` contrasts, so some results could reach significance by chance. A stricter threshold that divides 0.05 by `r n_contrasts` (`r sprintf("%.4f", strict_alpha)`) still keeps every contrast with p < 0.001. Fathers aged 35 to 39 have lower odds (OR `r orv(pat_age_label, "35-39", "30-34")`, p = `r pvalue_of(pat_age_label, "35-39", "30-34")`), but that result does not pass the stricter threshold.
+
+These crude odds ratios describe association, not cause. Each table counts infants by one characteristic only. The same infant can fall into several high-odds groups. For example, a mother aged 15 to 17 is too young to have finished high school. Her infant counts in both the under-20 group and the no-diploma group. The tables cannot show which characteristic goes with the higher odds. The analysis also excludes unknown and suppressed categories, and the preterm group covers only the weeks CDC shows.
+
+# Question 6: Sign test for the twin data
+
+## 6a. Dizygotic pairs
+
+The sign test counts the pairs where the SIDS twin weighed less. The null hypothesis says a pair without a tie is equally likely to favor either twin. The count of lighter SIDS twins then follows a binomial distribution with probability 0.5. The alternative says the SIDS twin tends to be lighter. The sign test fits because the test needs no normality assumption and the twin data have only 19 and 22 pairs. A tied pair carries no direction. The test drops tied pairs and reduces the number of pairs.
+
+```{r q6}
+sign_test <- function(d, label) {
+  neg <- sum(d < 0)
+  pos <- sum(d > 0)
+  tie <- sum(d == 0)
+  n_untied <- neg + pos
+  binom_test <- binom.test(neg, n_untied, 0.5, alternative = "greater")
+  tibble(set = label,
+         pairs = length(d),
+         negative = neg,
+         positive = pos,
+         ties_dropped = tie,
+         m = n_untied,
+         prop_negative = neg / n_untied,
+         p_one_sided = binom_test$p.value)
+}
+sign_results <- bind_rows(sign_test(dz$d, "Dizygotic"),
+                sign_test(mz$d, "Monozygotic"),
+                sign_test(c(dz$d, mz$d), "Combined"))
+sign_results |>
+  mutate(prop_negative = round(prop_negative, 3), p_one_sided = fmt_p(p_one_sided)) |>
+  kable(caption = "One-sided exact sign tests (negative = SIDS twin lighter).")
+```
+
+```{r q6-detail}
+n_max <- max(nrow(dz), nrow(mz))
+data.frame(pair = 1:n_max,
+           dizygotic = c(dz$d, rep(NA, n_max - nrow(dz))),
+           monozygotic = c(mz$d, rep(NA, n_max - nrow(mz)))) |>
+  kable(caption = "Within-pair differences (SIDS minus non-SIDS, g).")
+```
+
+For the dizygotic pairs, the SIDS twin weighed less in `r sign_results$negative[1]` of `r sign_results$m[1]` untied pairs, and the one-sided exact p-value is `r fmt_p(sign_results$p_one_sided[1])`. So the data do not show that the dizygotic SIDS twin tends to be lighter. One pair tied at 3,005 g, so the test dropped that pair.
+
+## 6b. Monozygotic pairs
+
+The hypotheses and tie handling match part (a). For the monozygotic pairs, the SIDS twin weighed less in `r sign_results$negative[2]` of `r sign_results$m[2]` pairs, and the one-sided exact p-value is `r fmt_p(sign_results$p_one_sided[2])`. So the data do not show that the monozygotic SIDS twin tends to be lighter. No pair tied.
+
+## 6c. Combined pairs
+
+The hypotheses and tie handling match part (a). For the combined set, the SIDS twin weighed less in `r sign_results$negative[3]` of `r sign_results$m[3]` untied pairs, and the one-sided exact p-value is `r fmt_p(sign_results$p_one_sided[3])`. One pair tied, so the test dropped that pair.
+
+
+
+Combining the two twin types is only partly appropriate. The sign test needs independent pairs, and all 41 pairs satisfy that. The test also needs every pair to share the same probability that the SIDS twin is lighter. Dizygotic and monozygotic pairs differ in genetic similarity. So the probability could differ by type, and the combined p-value would describe neither type alone. The shares of lighter SIDS twins are `r round(sign_results$prop_negative[1],2)` for dizygotic pairs and `r round(sign_results$prop_negative[2],2)` for monozygotic pairs. These shares are very similar. The combined test adds power without hiding a clear difference. The sign test uses only the direction of each difference, not its size. The sign test has less power than the paired t-test in Question 3. Both tests reach the same conclusion. No test rejects the null hypothesis.
+
+# Question 7: SIDS mortality rate and confidence intervals
+
+## 7a. Rate per 100,000 live births
+
+```{r q7a}
+x <- TOTAL_SIDS
+n <- TOTAL_BIRTHS
+rate100k <- x / n * 1e5
+rate100k
+```
+
+The 2024 SIDS mortality rate is `r round(rate100k, 2)` per 100,000 live births. The numerator is `r format(x, big.mark = ",")` SIDS deaths (ICD-10 R95), and the denominator is `r format(n, big.mark = ",")` U.S. live births in 2024. Both counts come from the total row of "2024_sex_SIDS.xls". The source is the CDC WONDER Linked Birth / Infant Death Records, 2017-2024 Expanded, from the National Center for Health Statistics. The rate equals `r format(x, big.mark = ",")` divided by `r format(n, big.mark = ",")`, multiplied by 100,000.
+
+## 7b-d. Three 95% confidence intervals
+
+The symbol $x$ is the observed count of 1,350 SIDS deaths. The symbol $n$ is the number of live births (3,628,934). The symbol $p$ is the probability that a birth ends in a SIDS death. The death count $X$ follows a binomial distribution with $n$ births and probability $p$. SIDS is rare and $n$ is large. So $X$ approximately follows a Poisson distribution with mean $\lambda = np$. The CI for the rate equals the CI for $\lambda$ divided by $n$.
+
+The symbol $\chi^2_{k,q}$ is the $q$ quantile of the chi-square distribution with $k$ degrees of freedom. Interval (b) is the exact Poisson interval, $\lambda_L=\tfrac12\chi^2_{2x,\,0.025}$ and $\lambda_U=\tfrac12\chi^2_{2(x+1),\,0.975}$. Interval (c) is the normal approximation, $x \pm 1.96\sqrt{x}$. Interval (d) is the square-root transformation, $\left(\sqrt{x} \pm 1.96/2\right)^2$.
+
+```{r q7bcd}
+z_crit <- qnorm(0.975)
+ci <- tibble(method = c("(b) Poisson exact (chi-square)",
+                        "(c) Normal approximation",
+                        "(d) Square-root transformation"),
+             count_lo = c(qchisq(0.025, 2 * x) / 2, x - z_crit * sqrt(x), (sqrt(x) - z_crit / 2)^2),
+             count_hi = c(qchisq(0.975, 2 * (x + 1)) / 2, x + z_crit * sqrt(x), (sqrt(x) + z_crit / 2)^2)) |>
+  mutate(rate_lo = count_lo / n * 1e5,
+         rate_hi = count_hi / n * 1e5,
+         width = rate_hi - rate_lo,
+         lower_margin = rate100k - rate_lo,
+         upper_margin = rate_hi - rate100k)
+stopifnot(abs(ci$count_lo[1] - poisson.test(x)$conf.int[1]) < 1e-6)   # cross-check with poisson.test
+ci |>
+  mutate(across(where(is.numeric), ~ round(.x, 3))) |>
+  kable(caption = "95% CIs for the count and for the rate per 100,000 live births.")
+```
+
+The three intervals agree closely. The exact interval is `r round(ci$rate_lo[1],2)` to `r round(ci$rate_hi[1],2)` per 100,000. The normal interval is `r round(ci$rate_lo[2],2)` to `r round(ci$rate_hi[2],2)`. The square-root interval is `r round(ci$rate_lo[3],2)` to `r round(ci$rate_hi[3],2)`. The 1,350 events make the Poisson distribution nearly symmetric. So the approximations differ little from the exact interval. The exact interval extends slightly further above the rate than below it, because the Poisson distribution is right skewed. The normal interval is symmetric and ignores that skew. Both ends of the normal interval sit slightly below the exact ends. The square-root interval keeps part of the skew. The square-root interval's lower end matches the exact lower end, and its upper end sits only `r round(ci$rate_hi[1] - ci$rate_hi[3], 2)` below the exact upper end. So the 2024 SIDS rate most likely lies between about `r round(ci$rate_lo[1])` and `r round(ci$rate_hi[1])` deaths per 100,000 live births. Some infants who died in 2024 were born in 2023. The rate divides deaths by births from a slightly different group of infants.
+
+# Appendix: helper functions
+
+The report uses six helper functions. `read_wonder()` reads a CDC WONDER file and its total row. `wmoments()` computes the weighted mean, SD, skewness and excess kurtosis from grouped counts. `welch_grouped()` runs a Welch t-test on grouped counts. `gquantile()` finds percentiles in grouped data. `mean_bounds()` bounds a mean when CDC hides some deaths. `fmt_p()` formats p-values.
+
+```{r helpers, eval = FALSE}
+# Read a CDC WONDER export (tab-delimited, saved with a .xls extension).
+# Returns the data rows and the totals row.
+read_wonder <- function(path) {
+  file_lines <- readLines(path, warn = FALSE)
+  # The data block ends just before the first "---" line; notes follow it.
+  last_data_line <- which(startsWith(file_lines, '"---"'))[1] - 1
+  data_text <- paste(file_lines[1:last_data_line], collapse = "\n")
+  table_raw <- read.delim(text = data_text,
+                          quote = '"',
+                          stringsAsFactors = FALSE,
+                          check.names = FALSE,
+                          colClasses = "character")
+  names(table_raw) <- c("note", "label", "code", "deaths", "births", "rate")
+  is_total_row <- table_raw$note %in% "Total"
+  rows <- table_raw[!is_total_row, c("label", "code", "deaths", "births", "rate")]
+  rows$deaths <- as.numeric(rows$deaths)
+  rows$births <- as.numeric(rows$births)
+  total <- NULL
+  if (any(is_total_row)) {
+    total <- list(deaths = as.numeric(table_raw$deaths[is_total_row]),
+                  births = as.numeric(table_raw$births[is_total_row]))
+  }
+  list(rows = rows, total = total)
+}
+
+# Weighted mean, SD, skewness and excess kurtosis from grouped counts.
+# values = class values (e.g. day of age); counts = number in each class.
+wmoments <- function(values, counts) {
+  total_n <- sum(counts)
+  mean_value <- sum(values * counts) / total_n
+  deviation <- values - mean_value
+  variance <- sum(counts * deviation^2) / (total_n - 1)
+  second_moment <- sum(counts * deviation^2) / total_n
+  third_moment <- sum(counts * deviation^3) / total_n
+  fourth_moment <- sum(counts * deviation^4) / total_n
+  skewness <- third_moment / second_moment^1.5
+  excess_kurtosis <- fourth_moment / second_moment^2 - 3
+  list(N = total_n,
+       mean = mean_value,
+       sd = sqrt(variance),
+       skew = skewness,
+       exkurt = excess_kurtosis)
+}
+
+# Welch two-sample t-test computed from grouped counts.
+welch_grouped <- function(values1, counts1, values2, counts2, conf = 0.95) {
+  group1 <- wmoments(values1, counts1)
+  group2 <- wmoments(values2, counts2)
+  mean_diff <- group1$mean - group2$mean
+  var_of_mean1 <- group1$sd^2 / group1$N
+  var_of_mean2 <- group2$sd^2 / group2$N
+  std_error <- sqrt(var_of_mean1 + var_of_mean2)
+  # Welch-Satterthwaite degrees of freedom
+  df_welch <- std_error^4 /
+    (var_of_mean1^2 / (group1$N - 1) + var_of_mean2^2 / (group2$N - 1))
+  t_stat <- mean_diff / std_error
+  p_value <- 2 * pt(-abs(t_stat), df_welch)
+  t_crit <- qt(1 - (1 - conf) / 2, df_welch)
+  list(mean1 = group1$mean, mean2 = group2$mean,
+       sd1 = group1$sd, sd2 = group2$sd,
+       n1 = group1$N, n2 = group2$N,
+       diff = mean_diff,
+       se = std_error,
+       t = t_stat,
+       df = df_welch,
+       p = p_value,
+       lo = mean_diff - t_crit * std_error,
+       hi = mean_diff + t_crit * std_error)
+}
+
+# Percentiles of grouped data, interpolating linearly inside each class.
+# lower = lower class limits; width = class width; counts = number in each class.
+gquantile <- function(lower, width, counts, probs) {
+  cum_share <- cumsum(counts) / sum(counts)
+  prev_cum_share <- c(0, head(cum_share, -1))
+  sapply(probs, function(prob) {
+    class_index <- which(cum_share >= prob)[1]
+    share_into_class <- (prob - prev_cum_share[class_index]) /
+      (cum_share[class_index] - prev_cum_share[class_index])
+    lower[class_index] + width * share_into_class
+  })
+}
+
+# Lowest and highest possible mean age when CDC hides days with 1-9 deaths.
+# The hidden deaths go on unobserved days, at most max_per_day per day:
+# earliest days for the lower bound, latest days for the upper bound.
+mean_bounds <- function(day, counts, total, max_day = 364, max_per_day = 9) {
+  hidden_deaths <- total - sum(counts)
+  unobserved_days <- setdiff(0:max_day, day)
+  stopifnot(hidden_deaths <= max_per_day * length(unobserved_days))
+  days_needed <- ceiling(hidden_deaths / max_per_day)
+  deaths_on_last_day <- hidden_deaths - max_per_day * (days_needed - 1)
+  hidden_per_day <- c(rep(max_per_day, days_needed - 1), deaths_on_last_day)
+  observed_age_sum <- sum(day * counts)
+  mean_if_hidden_on <- function(days) {
+    hidden_age_sum <- sum(days[1:days_needed] * hidden_per_day)
+    (observed_age_sum + hidden_age_sum) / total
+  }
+  c(lower = mean_if_hidden_on(sort(unobserved_days)),
+    upper = mean_if_hidden_on(sort(unobserved_days, decreasing = TRUE)),
+    hidden_deaths = hidden_deaths,
+    hidden_days = length(unobserved_days))
+}
+
+# Format p-values: "<0.001" for very small values, otherwise 3 decimals.
+fmt_p <- function(p) {
+  ifelse(p < 0.001, "<0.001", formatC(p, format = "f", digits = 3))
+}
+```
